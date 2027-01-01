@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -40,6 +41,79 @@ class NarrationTests(unittest.TestCase):
                 self.assertTrue(
                     send.call_args.args[0].endswith("/stock/with-timestamps")
                 )
+
+    def test_library_plan_denial_uses_same_narrator_through_fal(self):
+        voice = queue.NARRATORS["warm"][1]
+        denied = httpx.Response(400, json={"detail": {"status": "paid_plan_required"}})
+        result = {
+            "audio": {"url": "https://example.com/narration.mp3"},
+            "timestamps": [
+                {"word": "Good", "start": 0.0, "end": 0.3},
+                {"word": "morning!", "start": 0.5, "end": 1.2},
+            ],
+        }
+        with (
+            tempfile.TemporaryDirectory() as base,
+            patch.dict(os.environ, {"FAL_KEY": "fixture"}),
+            patch.object(httpx, "post", return_value=denied) as direct,
+            patch.object(providers, "fal_request", return_value=result) as send,
+            patch.object(
+                httpx, "get", return_value=httpx.Response(200, content=b"audio")
+            ) as download,
+        ):
+            for name in ["short", "episode"]:
+                folder = Path(base) / name
+                folder.mkdir()
+                raw, timing = render.record_scene(
+                    "Good morning!", voice, folder, folder, lambda _: None
+                )
+                self.assertEqual(raw, b"audio")
+                self.assertEqual("".join(timing["characters"]), "Good morning!")
+                self.assertEqual(timing["character_end_times_seconds"][-1], 1.2)
+                self.assertEqual(send.call_args.args[1]["voice"], voice)
+                self.assertNotIn("headers", download.call_args.kwargs)
+            self.assertEqual(send.call_count, 2)
+            direct.assert_called_once()
+
+    def test_no_alternate_speech_charge_after_auth_failure_or_for_clones(self):
+        with (
+            tempfile.TemporaryDirectory() as base,
+            patch.dict(os.environ, {"FAL_KEY": "fixture"}),
+            patch.object(providers, "fal_request") as send,
+        ):
+            folder = Path(base) / "short"
+            for reason, voice in [
+                ("subscription_required", "private-clone"),
+                ("missing_permissions", queue.NARRATORS["warm"][1]),
+                ("quota_exceeded", queue.NARRATORS["warm"][1]),
+            ]:
+                with (
+                    patch.object(
+                        httpx,
+                        "post",
+                        return_value=httpx.Response(
+                            400, json={"detail": {"status": reason}}
+                        ),
+                    ),
+                    self.assertRaises(providers.ProductionError),
+                ):
+                    render.record_scene("Hello", voice, folder, folder, lambda _: None)
+            send.assert_not_called()
+
+    def test_fal_alignment_on_missing_timestamps(self):
+        replies = [
+            {"audio": {"url": "https://example.com/audio.mp3"}},
+            {"characters": [{"text": "A", "start": 0, "end": 0.3}]},
+        ]
+        with (
+            patch.object(providers, "fal_request", side_effect=replies) as send,
+            patch.object(httpx, "get", return_value=httpx.Response(200, content=b"a")),
+        ):
+            _, times = providers.fal_narrate("A", "voice", Path("scene"), lambda: None)
+            self.assertEqual(times["characters"], ["A"])
+            self.assertEqual(
+                send.call_args.args[0], "fal-ai/elevenlabs/forced-alignment"
+            )
 
     def test_invalid_format_stops_before_request(self):
         with (

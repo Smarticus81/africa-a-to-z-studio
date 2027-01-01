@@ -12,17 +12,19 @@ from .providers import (
     DELIVERY_FPS,
     LIMITED_ACCOUNT_CHECK,
     ProductionError,
+    VoicePlanError,
     atomic_file,
     check_speech_access,
     check_voice_account,
     fal_asset,
+    fal_narrate,
     json_file,
     media_uri,
     narrate,
     plan_cut,
     save_json,
 )
-from .queue import init, preview_digest, voice_id
+from .queue import NARRATORS, init, preview_digest, voice_id
 
 
 def ffmpeg(args):
@@ -123,6 +125,35 @@ def validated_cut(path, short):
     ffmpeg(["-i", path, "-f", "null", "-"])
 
 
+def record_scene(text, voice, folder, path, progress):
+    # Only use the alternative billing route for our public catalog. Keep
+    # clones private, and never retry ambiguous errors through a second API.
+    route = folder.parent / "narration-route.json"
+    public = any(voice == item[1] for item in NARRATORS.values())
+    if not route.exists():
+        try:
+            return narrate(text, voice)
+        except VoicePlanError:
+            if (
+                not public
+                or not os.getenv("FAL_KEY")
+                or os.getenv("STUDIO_SPEECH_MODEL", "eleven_v4") != "eleven_v4"
+            ):
+                raise
+            save_json(route, {"voice": voice, "provider": "fal"})
+    if not public or json_file(route) != {"voice": voice, "provider": "fal"}:
+        raise ProductionError(
+            "The saved narration route has changed. Generate a fresh preview."
+        )
+    progress("Recording the same ElevenLabs narrator via fal")
+    return fal_narrate(
+        text,
+        voice,
+        path,
+        lambda: progress("Recording the same ElevenLabs narrator via fal"),
+    )
+
+
 def shots_with_audio(folder, brief, short, voice, progress):
     feedback = None
     for attempt in range(3):
@@ -148,7 +179,9 @@ def shots_with_audio(folder, brief, short, voice, progress):
             alignment = path / "timing.json"
             if not speech.exists() or not alignment.exists():
                 progress(f"Recording narration {n} of {len(plan['scenes'])}")
-                raw, timing = narrate(scene["narration"], voice)
+                raw, timing = record_scene(
+                    scene["narration"], voice, folder, path, progress
+                )
                 save_json(alignment, timing)
                 atomic_file(speech, raw)
             times.append(duration(speech))

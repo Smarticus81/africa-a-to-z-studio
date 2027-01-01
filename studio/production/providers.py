@@ -15,6 +15,10 @@ class ProductionError(Exception):
     pass
 
 
+class VoicePlanError(ProductionError):
+    """The direct API explicitly declined a request because of the plan."""
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -229,7 +233,9 @@ def voice_error(response, operation):
 
 def voice_result(response, operation):
     if response.is_error:
-        _, message = voice_error(response, operation)
+        category, message = voice_error(response, operation)
+        if category == "plan" and operation == "Narration":
+            raise VoicePlanError(message)
         raise ProductionError(message)
     return response.json()
 
@@ -354,7 +360,7 @@ def queue_url(value):
     return value
 
 
-def fal_result(model, payload, receipt, kind, tick):
+def fal_request(model, payload, receipt, tick):
     """Persist the request receipt before polling. Restarting resumes the same paid request."""
     import time
 
@@ -363,7 +369,7 @@ def fal_result(model, payload, receipt, kind, tick):
     if not receipt.exists():
         if pending.exists():
             raise ProductionError(
-                "Video submission was interrupted before its receipt arrived. Check fal request history before starting a new production."
+                "A fal submission was interrupted before its receipt arrived. Check fal request history before starting a new production."
             )
         tick()
         pending.touch()
@@ -372,7 +378,7 @@ def fal_result(model, payload, receipt, kind, tick):
         )
         if 400 <= res.status_code < 500:
             pending.unlink(missing_ok=True)
-        data = checked(res, "Video submission").json()
+        data = checked(res, "fal submission").json()
         save_json(
             receipt,
             {
@@ -388,7 +394,7 @@ def fal_result(model, payload, receipt, kind, tick):
         if res.status_code == 429 or res.status_code >= 500:
             time.sleep(5)
             continue
-        status = checked(res, "Video queue").json()["status"]
+        status = checked(res, "fal queue").json()["status"]
         if status == "COMPLETED":
             break
         if status not in {"IN_QUEUE", "IN_PROGRESS"}:
@@ -400,15 +406,103 @@ def fal_result(model, payload, receipt, kind, tick):
         raise ProductionError(
             "The video provider is still working. Resume to check the same request."
         )
-    result = checked(
+    return checked(
         httpx.get(queue_url(urls["result"]), headers=headers, timeout=90),
-        "Scene result",
+        "fal result for " + model,
     ).json()
+
+
+def fal_result(model, payload, receipt, kind, tick):
+    result = fal_request(model, payload, receipt, tick)
     item = result["images"][0] if kind == "image" else result["video"]
     url = item["url"]
     if urlparse(url).scheme != "https":
         raise ProductionError("The video provider returned an invalid media address.")
     return url
+
+
+def character_times(items):
+    """Normalize fal character or word timings for the existing caption editor."""
+    if isinstance(items, dict) and items.get("characters"):
+        return items
+    if not items or not isinstance(items, list):
+        return None
+    if len(items) == 1 and isinstance(items[0], dict) and "characters" in items[0]:
+        return character_times(items[0])
+    chars, starts, ends = [], [], []
+    try:
+        for item in items:
+            word = (
+                item.get("word")
+                or item.get("text")
+                or item.get("character")
+                or item.get("char")
+            )
+            if not word:
+                continue
+            a = float(item.get("start", item.get("start_time")))
+            b = float(item.get("end", item.get("end_time")))
+            if a < 0 or b < a or b > 120:
+                return None
+            if (
+                chars
+                and ("word" in item or len(word) > 1)
+                and not chars[-1].isspace()
+                and not word.startswith(" ")
+            ):
+                chars.append(" ")
+                starts.append(ends[-1])
+                ends.append(ends[-1])
+            chars.extend(word)
+            starts.extend([a] * len(word))
+            ends.extend([b] * len(word))
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not chars:
+        return None
+    return {
+        "characters": chars,
+        "character_start_times_seconds": starts,
+        "character_end_times_seconds": ends,
+    }
+
+
+def fal_narrate(text, voice_id, folder, tick):
+    """Use the same public ElevenLabs narrator via the studio's fal account."""
+    result = fal_request(
+        "elevenlabs/tts/eleven-v4",
+        {
+            "text": text,
+            "voice": voice_id,
+            "stability": 0.5,
+            "similarity_boost": 0.8,
+            "timestamps": True,
+            "output_format": "mp3_44100_128",
+        },
+        folder / "speech.receipt.json",
+        tick,
+    )
+    url = result["audio"]["url"]
+    if urlparse(url).scheme != "https":
+        raise ProductionError("The voice service returned an invalid audio address.")
+    timing = character_times(result.get("timestamps"))
+    if not timing:
+        data = fal_request(
+            "fal-ai/elevenlabs/forced-alignment",
+            {
+                "text": text,
+                "audio_url": url,
+            },
+            folder / "alignment.receipt.json",
+            tick,
+        )
+        timing = character_times(data.get("characters"))
+    if not timing:
+        raise ProductionError("The voice service did not return caption timing.")
+    audio = checked(
+        httpx.get(url, timeout=90, follow_redirects=True), "Narration download"
+    )
+    return audio.content, timing
 
 
 DELIVERY_FPS = 60
