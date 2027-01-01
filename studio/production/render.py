@@ -7,8 +7,10 @@ import subprocess
 import time
 
 from .providers import (
+    LIMITED_ACCOUNT_CHECK,
     ProductionError,
     atomic_file,
+    check_speech_access,
     check_voice_account,
     fal_asset,
     json_file,
@@ -438,15 +440,22 @@ def diagnose_paused_narration(store):
     legacy_error = "Narration returned HTTP 401. Check the provider account, credits and configured model."
     with store.connect() as db:
         paused = db.execute(
-            "SELECT 1 FROM productions WHERE state='paused' AND error=? LIMIT 1",
-            (legacy_error,),
+            "SELECT voice,error FROM productions WHERE state='paused' AND error IN (?,?) ORDER BY created DESC LIMIT 1",
+            (legacy_error, LIMITED_ACCOUNT_CHECK),
         ).fetchone()
     if paused:
-        message = check_voice_account()
+        message = paused["error"]
+        if message == legacy_error:
+            message = check_voice_account()
+        if message == LIMITED_ACCOUNT_CHECK:
+            try:
+                message = check_speech_access(voice_id(store, paused["voice"]))
+            except ProductionError as exc:
+                message = str(exc)
         with store.connect() as db:
             db.execute(
-                "UPDATE productions SET error=? WHERE state='paused' AND error=?",
-                (message, legacy_error),
+                "UPDATE productions SET error=? WHERE state='paused' AND voice=? AND error IN (?,?)",
+                (message, paused["voice"], legacy_error, LIMITED_ACCOUNT_CHECK),
             )
 
 

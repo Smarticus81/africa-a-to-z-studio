@@ -185,6 +185,7 @@ def voice_error(response, operation):
             "subscription_required",
             "feature_not_available",
             "paid_plan_required",
+            "free_users_not_allowed",
         },
         "activity": {"detected_unusual_activity", "unusual_activity"},
         "rate": {"rate_limit_exceeded", "concurrent_limit_exceeded"},
@@ -217,6 +218,9 @@ def voice_result(response, operation):
     return response.json()
 
 
+LIMITED_ACCOUNT_CHECK = "ElevenLabs declined narration. Check the key’s Text to Speech permission and credit limit, then resume for a detailed response."
+
+
 def check_voice_account():
     """Diagnose an earlier 401 without synthesis or requiring additional key scopes."""
     try:
@@ -230,7 +234,7 @@ def check_voice_account():
             if category in {"key", "activity", "quota"}:
                 return message
             # A speech-only key may be valid even when subscription lookup is denied.
-            return "ElevenLabs declined narration. Check the key’s Text to Speech permission and credit limit, then resume for a detailed response."
+            return LIMITED_ACCOUNT_CHECK
         account = response.json()
         if account.get("status") == "free_disabled":
             logger.warning("ElevenLabs account check reason=free_disabled")
@@ -265,12 +269,12 @@ def clone_voice(name, audio, filename, mime):
     return voice_result(response, "Voice enrollment")
 
 
-def narrate(text, voice_id):
-    res = httpx.post(
+def speech_request(text, voice_id, *, timeout):
+    return httpx.post(
         f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/with-timestamps",
         headers=voice_headers(),
         params={"output_format": "mp3_44100_128"},
-        timeout=120,
+        timeout=timeout,
         json={
             "text": text,
             "model_id": os.getenv("STUDIO_SPEECH_MODEL", "eleven_v4"),
@@ -281,7 +285,26 @@ def narrate(text, voice_id):
             },
         },
     )
-    data = voice_result(res, "Narration")
+
+
+def check_speech_access(voice_id):
+    """An explicit denial is useful. An empty-input validation error proves nothing."""
+    try:
+        response = speech_request("", voice_id, timeout=8)
+        if response.status_code in {401, 402, 403, 429}:
+            _, message = voice_error(response, "Narration")
+            return message
+        logger.warning(
+            "ElevenLabs empty speech check HTTP %d reason=inconclusive",
+            response.status_code,
+        )
+    except httpx.HTTPError:
+        logger.warning("ElevenLabs empty speech check reason=unavailable")
+    return "ElevenLabs declined narration. Check Text to Speech access and the key’s credit limit, then choose Resume production to retry the saved scene."
+
+
+def narrate(text, voice_id):
+    data = voice_result(speech_request(text, voice_id, timeout=120), "Narration")
     alignment = data.get("alignment") or data.get("normalized_alignment")
     if not alignment or not alignment.get("characters"):
         raise ProductionError(

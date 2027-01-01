@@ -113,3 +113,36 @@ class NarrationTests(unittest.TestCase):
             message = providers.check_voice_account()
         self.assertIn("Text to Speech", message)
         self.assertNotIn("User read", message)
+
+    def test_only_a_speech_denial_confirms_missing_speech_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(tmp)
+            queue.init(store)
+            with store.connect() as db:
+                db.execute(
+                    "INSERT INTO productions VALUES ('a','film','personal story','warm','paused','scene one',?,1)",
+                    (providers.LIMITED_ACCOUNT_CHECK,),
+                )
+            denial = httpx.Response(
+                401, json={"detail": {"status": "missing_permissions"}}
+            )
+            with (
+                patch.object(httpx, "post", return_value=denial) as send,
+                patch.object(httpx, "get") as read,
+            ):
+                render.diagnose_paused_narration(store)
+                render.diagnose_paused_narration(store)
+                send.assert_called_once()
+                self.assertEqual(send.call_args.kwargs["json"]["text"], "")
+                self.assertNotIn("personal story", str(send.call_args))
+                read.assert_not_called()
+            with store.connect() as db:
+                job = db.execute("SELECT state,error FROM productions").fetchone()
+            self.assertEqual(job["state"], "paused")
+            self.assertIn("allow Text to Speech", job["error"])
+
+    def test_empty_input_rejection_is_inconclusive(self):
+        with patch.object(httpx, "post", return_value=httpx.Response(422)):
+            message = providers.check_speech_access("stock")
+        self.assertIn("Resume production", message)
+        self.assertNotIn("allow Text to Speech", message)
