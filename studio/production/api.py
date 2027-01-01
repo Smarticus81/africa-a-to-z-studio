@@ -479,6 +479,11 @@ def register(app, store):
         queue.approve(store, job, body.preview_sha256)
         return {"ok": True}
 
+    @app.post("/api/productions/{job}/retry-sync")
+    def retry_sync(job: str):
+        queue.retry_sync(store, job)
+        return {"ok": True}
+
     @app.post("/api/productions/{job}/{action}")
     def control(job: str, action: Literal["pause", "resume"]):
         with store.connect() as db:

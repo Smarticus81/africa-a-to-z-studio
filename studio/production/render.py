@@ -14,6 +14,7 @@ from threading import Lock, Semaphore
 from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field
 
+from . import sync_media
 from .art import (
     digest,
     panel_reason,
@@ -29,6 +30,7 @@ from .providers import (
     LIMITED_ACCOUNT_CHECK,
     SYNC_PORTRAIT,
     ProductionError,
+    SyncRejected,
     VoicePlanError,
     atomic_file,
     check_speech_access,
@@ -45,7 +47,15 @@ from .providers import (
     plan_cut,
     save_json,
 )
-from .queue import NARRATORS, first_recording, init, preview_digest, voice_id
+from .queue import (
+    NARRATORS,
+    first_recording,
+    init,
+    preview_digest,
+    unfinished_sync_receipts,
+    voice_id,
+)
+from .sync_errors import LEGACY_LINK_ERROR
 
 
 def ffmpeg(args):
@@ -699,17 +709,7 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
 def archive(folder, job, short):
     if not os.getenv("STUDIO_S3_BUCKET"):
         return
-    import boto3
-    from botocore.config import Config
-
-    client = boto3.client(
-        "s3",
-        endpoint_url=os.environ["STUDIO_S3_ENDPOINT"],
-        region_name=os.environ["STUDIO_S3_REGION"],
-        aws_access_key_id=os.environ["STUDIO_S3_ACCESS_KEY_ID"],
-        aws_secret_access_key=os.environ["STUDIO_S3_SECRET_ACCESS_KEY"],
-        config=Config(s3={"addressing_style": "virtual"}),
-    )
+    client = sync_media.storage_client()
     stem = "short" if short else "episode"
     for name in (stem + ".mp4", stem + ".vtt"):
         client.upload_file(
@@ -762,45 +762,38 @@ def diagnose_paused_narration(store):
             )
 
 
-def unfinished_sync_receipts(folder):
-    """Skip completed performances and shots already sent to interpolation."""
-    if (folder / "line.receipt.json").is_file():
-        yield folder / "line.receipt.json"
-    for cut in ("short", "episode"):
-        for receipt in sorted(
-            (folder / cut).glob("edit-*/shot-*/performance.receipt.json")
-        ):
-            if not any(
-                (receipt.parent / f"performance.{suffix}").exists()
-                for suffix in ("mp4", "interpolation.json")
-            ):
-                yield receipt
-
-
 def diagnose_paused_sync(store):
-    # Older builds discarded fal's validation reason. Re-read only existing
-    # results and leave both the receipts and paused state intact.
+    """Upgrade rejected legacy receipts without submitting any work."""
     with store.connect() as db:
         rows = db.execute(
-            "SELECT id FROM productions WHERE state='paused' AND error=? ORDER BY created DESC LIMIT 5",
-            (LEGACY_SYNC_ERROR,),
+            "SELECT id,error FROM productions WHERE state='paused' AND error IN (?,?) ORDER BY created DESC LIMIT 5",
+            (LEGACY_SYNC_ERROR, LEGACY_LINK_ERROR),
         ).fetchall()
-    if rows:
-        logging.getLogger(__name__).warning(
-            "Sync 3 checking saved results for %d paused production(s)", len(rows)
-        )
     for row in rows:
         folder = store.directory / "productions" / row["id"]
-        messages = []
-        for path in list(unfinished_sync_receipts(folder))[:4]:
-            message = diagnose_sync_receipt(path)
-            if message:
-                messages.append(message)
-        if messages:
+        failures = []
+        for path in unfinished_sync_receipts(folder):
+            failure = diagnose_sync_receipt(path)
+            if failure:
+                failures.append(failure)
+        if failures:
+            # Never suggest resubmission when a shot requires changes.
+            failure = next(
+                (f for f in failures if f.state == "sync_review"), failures[0]
+            )
+            if failure.reason == "media_delivery":
+                sync_media.check_storage()
             with store.connect() as db:
-                db.execute(
-                    "UPDATE productions SET error=? WHERE id=? AND state='paused' AND error=?",
-                    (messages[0], row["id"], LEGACY_SYNC_ERROR),
+                changed = db.execute(
+                    "UPDATE productions SET state=?,step='Lip sync stopped',error=? "
+                    "WHERE id=? AND state='paused' AND error=?",
+                    (failure.state, str(failure), row["id"], row["error"]),
+                ).rowcount
+            if changed:
+                logging.getLogger(__name__).warning(
+                    "Sync 3 marked %d rejected shot(s) for producer review, state=%s",
+                    len(failures),
+                    failure.state,
                 )
 
 
@@ -924,8 +917,12 @@ def run_jobs(store):
             )
             with store.connect() as db:
                 db.execute(
-                    "UPDATE productions SET state='paused',error=? WHERE id=? AND state='working'",
-                    (message, row["id"]),
+                    "UPDATE productions SET state=?,error=? WHERE id=? AND state='working'",
+                    (
+                        exc.state if isinstance(exc, SyncRejected) else "paused",
+                        message,
+                        row["id"],
+                    ),
                 )
 
 

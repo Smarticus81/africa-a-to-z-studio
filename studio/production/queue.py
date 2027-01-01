@@ -6,7 +6,7 @@ import re
 import time
 import uuid
 
-from .providers import ProductionError
+from .providers import ProductionError, json_file
 
 # Curated from ElevenLabs' African accent collection. The saved choice is also
 # resolved to a fixed provider ID for each production, including its full cut.
@@ -73,7 +73,7 @@ def init(store):
         db.execute(
             "UPDATE productions SET state='archived',step='Earlier production',"
             "error='Choose an African narrator and generate a fresh animated preview.' "
-            "WHERE state IN ('queued','working','paused','awaiting_approval') "
+            "WHERE state IN ('queued','working','paused','awaiting_approval','sync_rejected','sync_review') "
             "AND NOT EXISTS (SELECT 1 FROM production_reviews WHERE job=productions.id)"
         )
         db.execute(
@@ -263,7 +263,7 @@ def begin(
     elif not comparison:
         db.execute(
             "UPDATE productions SET state='superseded',step='Earlier preview' "
-            "WHERE film=? AND state IN ('awaiting_approval','paused') "
+            "WHERE film=? AND state IN ('awaiting_approval','paused','sync_rejected','sync_review') "
             "AND id NOT IN (SELECT job FROM scene_comparisons)",
             (row["id"],),
         )
@@ -408,6 +408,10 @@ def change_run(db, film, action, requested_job=None):
             (row["id"],),
         )
         return "I paused the production. Any provider request already submitted may finish and incur a charge."
+    if row["state"] == "sync_rejected":
+        return "That lip sync request was rejected. Open Videos and choose Retry lip sync to use provider credits for a new attempt."
+    if row["state"] == "sync_review":
+        return "Open Videos to review the lip sync issue before making a new take."
     if row["state"] != "paused":
         return "Only a paused production can be resumed."
     if db.execute(
@@ -420,3 +424,62 @@ def change_run(db, film, action, requested_job=None):
         (row["id"],),
     )
     return "I’m resuming from the saved scenes."
+
+
+def unfinished_sync_receipts(folder):
+    """Only Sync 3 receipts, never an original motion clip or interpolation."""
+    line = folder / "line.receipt.json"
+    if line.is_file() and not (folder / "line.mp4").exists():
+        yield line
+    for cut in ("short", "episode"):
+        for receipt in sorted(
+            (folder / cut).glob("edit-*/shot-*/performance.receipt.json")
+        ):
+            if not any(
+                (receipt.parent / f"performance.{suffix}").exists()
+                for suffix in ("mp4", "interpolation.json")
+            ):
+                yield receipt
+    for receipt in sorted((folder / "test").glob("edit-*/shot-*/*.sync.receipt.json")):
+        if not receipt.with_name(
+            receipt.name.removesuffix(".receipt.json") + ".mp4"
+        ).exists():
+            yield receipt
+
+
+def retry_sync(store, job):
+    """Only the explicit credit-using control can retire rejected receipts."""
+    with store.connect() as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute(
+            "SELECT p.film, p.voice, r.provider_id FROM productions p "
+            "JOIN films f ON f.id=p.film JOIN production_reviews r ON r.job=p.id "
+            "LEFT JOIN job_openings o ON o.job=p.id LEFT JOIN film_openings a ON a.film=p.film "
+            "WHERE p.id=? AND p.state='sync_rejected' AND p.brief=f.brief "
+            "AND p.voice=f.voice AND o.digest IS a.digest",
+            (job,),
+        ).fetchone()
+        if not row or resolve_voice(db, row["voice"]) != row["provider_id"]:
+            raise ProductionError(
+                "Refresh Videos and choose a matching version to retry."
+            )
+        if db.execute(
+            "SELECT 1 FROM productions WHERE film=? AND state IN ('queued','working')",
+            (row["film"],),
+        ).fetchone():
+            raise ProductionError("Another production for this film is running.")
+        rejected = []
+        for path in unfinished_sync_receipts(store.directory / "productions" / job):
+            rejection = json_file(path).get("rejection")
+            if rejection:
+                if rejection["reason"] not in {"media_delivery", "billing"}:
+                    raise ProductionError(rejection["message"])
+                rejected.append(path)
+        for path in rejected:
+            path.rename(path.with_suffix(f".rejected-{ident()}.json"))
+        # An HTTP 422 at submission has no receipt. All other receipts stay
+        # in place and are polled as usual. Never alter the approval record.
+        db.execute(
+            "UPDATE productions SET state='queued',step='Retrying lip sync',error=NULL WHERE id=?",
+            (job,),
+        )

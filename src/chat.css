@@ -575,6 +575,8 @@ dialog::backdrop {
   gap: 5px;
 }
 .paused .cz-runhead > span,
+.sync_rejected .cz-runhead > span,
+.sync_review .cz-runhead > span,
 .cz-older {
   background: #f7ecda;
   color: #76542c;

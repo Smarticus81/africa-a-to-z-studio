@@ -100,9 +100,19 @@ def main():
         )
         page = browser.new_page(viewport={"width": 1280, "height": 820})
         page.on("pageerror", lambda error: failures.append(str(error)))
+        retries = []
 
         def respond(route):
             path = route.request.url.removeprefix(BASE).split("?")[0]
+            if (
+                path == "/api/productions/failed/retry-sync"
+                and route.request.method == "POST"
+            ):
+                retries.append(path)
+                PROJECT["runs"][0].update(
+                    state="queued", step="Retrying lip sync", error=None
+                )
+                return route.fulfill(json={"ok": True})
             if route.request.method != "GET":
                 failures.append("Unexpected request: " + path)
                 return route.abort()
@@ -187,6 +197,33 @@ def main():
                 assert page.locator(selector).evaluate(
                     "(el)=>el.scrollWidth<=el.clientWidth+1"
                 ), (width, selector)
+        PROJECT["runs"].insert(
+            0,
+            dict(
+                RUN,
+                id="failed",
+                comparison=0,
+                outputs=[],
+                state="sync_rejected",
+                error="Sync 3 couldn’t read the picture or recording.",
+            ),
+        )
+        page.reload()
+        button("Videos").click()
+        retry = button("Retry lip sync")
+        expect(retry).to_be_visible()
+        expect(page.locator(".cz-progress")).to_contain_text("uses provider credits")
+        expect(page.locator(".cz-progress")).to_contain_text("stop for your approval")
+        expect(button("Resume production")).to_have_count(0)
+        expect(button("Approve preview & make episode")).to_have_count(0)
+        assert not retries
+        page.screenshot(path=output / "retry-mobile.png")
+        page.set_viewport_size({"width": 1280, "height": 820})
+        expect(retry).to_be_visible()
+        page.screenshot(path=output / "retry-desktop.png")
+        retry.click()
+        expect(button("Pause production")).to_be_visible()
+        assert len(retries) == 1
         assert not failures, failures
         browser.close()
     print(

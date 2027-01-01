@@ -196,7 +196,10 @@ export function ChatStudio() {
     if (modal && el && !el.open) el.showModal();
     if (!modal) setPreviewSetup(false);
   }, [modal]);
-  function action(run: Run, name: "pause" | "resume" | "approve") {
+  function action(
+    run: Run,
+    name: "pause" | "resume" | "approve" | "retry-sync",
+  ) {
     if (!film) return;
     task(async () => {
       await request(

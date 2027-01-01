@@ -40,6 +40,8 @@ Up to four independent scenes run concurrently. A shot that needs an earlier cha
 
 Plans, remote job receipts, completed scenes, and films persist on the Railway volume. Resuming a paused production reuses completed stages and known fal requests. If a submission is interrupted before a receipt is returned, the job pauses for investigation instead of silently resubmitting that scene. A repeated request to generate while a film is active reuses the active production. Starting a fresh production after completion incurs new provider charges. Each on-camera second and each cutaway can incur separate charges. Topaz interpolation adds a billed fal request per clip. The preview and the full episode are billed separately when started. Stop or limit spend in the provider dashboards. Final outputs are copied to the configured private Railway bucket.
 
+When **Lip sync stopped** appears in Videos, read the reason shown under the video title. If Sync 3 rejected the media links, **Retry lip sync** sends fresh links for rejected shots and continues the unfinished work. This uses provider credits. Completed stages stay saved. Resuming an interrupted request only checks its existing receipt. A preview retry still stops for producer approval.
+
 ## Railway setup
 
 Deploy the repository as a Dockerfile service with **one replica** and a persistent volume mounted at `/data`. Railway exposes the service on `PORT` and checks `/api/health`. Add the following service variables and apply the changes.
@@ -50,6 +52,7 @@ Deploy the repository as a Dockerfile service with **one replica** and a persist
 | OPENAI_API_KEY | An OpenAI project key with access to the configured editorial model |
 | ELEVENLABS_API_KEY | An ElevenLabs key with Text to Speech access. Enable Voices read and write for cloning |
 | FAL_KEY | A fal.ai key with credits for Nano Banana Pro, Veo 3.1, Gemini Omni Flash, Sync 3 and Topaz |
+| STUDIO_S3_ENDPOINT, STUDIO_S3_BUCKET, STUDIO_S3_REGION, STUDIO_S3_ACCESS_KEY_ID, STUDIO_S3_SECRET_ACCESS_KEY | Reference the private Railway bucket's HTTPS endpoint, bucket name, region and credentials for Sync 3 media delivery and final exports |
 | MIDJOURNEY_MCP_URL | HTTPS Streamable HTTP endpoint of a trusted Midjourney MCP service |
 | MIDJOURNEY_MCP_TOKEN | Bearer token, only if required by the MCP service |
 
@@ -65,7 +68,7 @@ The MCP client discovers `midjourney_imagine`, `imagine` or `generate_image`. Se
 
 `STUDIO_SCENE_CONCURRENCY` defaults to 4. Lower it to 1–3 if your account has tighter request limits. `STUDIO_EDITOR_MODEL` defaults to `gpt-6.3-astra`. `STUDIO_VISION_MODEL` defaults to the editor model and must support high-detail image input with JSON responses. `STUDIO_SPEECH_MODEL` defaults to `eleven_v4`. `STUDIO_IMAGE_MODEL`, `STUDIO_SCENE_MODEL`, `STUDIO_SYNC_MODEL` and `STUDIO_MOTION_MODEL` accept schema-compatible fal endpoints for Nano Banana Pro, its edit endpoint, presenter animation and Veo image-to-video respectively. Presenter animation defaults to `fal-ai/sync-lipsync/v3/image-to-video`. The optional Kling Avatar override also receives a motion prompt. Provider calls, including image reviews and corrections, can consume credits.
 
-The service stores files under `STUDIO_DATA` (default in Docker: `/data/studio`). Private bucket archival uses `STUDIO_S3_ENDPOINT`, `STUDIO_S3_BUCKET`, `STUDIO_S3_REGION`, `STUDIO_S3_ACCESS_KEY_ID` and `STUDIO_S3_SECRET_ACCESS_KEY` as Railway bucket variable references.
+The service stores files under `STUDIO_DATA` (default in Docker: `/data/studio`). Sync 3 requires downloadable files. The worker stages the original picture and recording under random keys in `sync-inputs/`, checks a signed GET for each, then sends fal links that expire in two hours. It requests deletion when it receives the result or a definitive rejection. An interruption can leave private copies in this folder after links expire.
 
 ## Develop
 

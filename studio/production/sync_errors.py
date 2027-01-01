@@ -4,6 +4,7 @@ import logging
 import re
 
 logger = logging.getLogger(__name__)
+LEGACY_LINK_ERROR = "Sync 3 couldn’t use a media link. Check how the studio supplied the picture and recording."
 
 # Only these diagnostic words may be logged. Provider responses can echo
 # media, input URLs, credentials, or the full request body.
@@ -108,7 +109,7 @@ def sync_rejection(response):
         "https",
     }:
         reason = "media_delivery"
-        message = "Sync 3 couldn’t use a media link. Check how the studio supplied the picture and recording."
+        message = "Sync 3 couldn’t read the picture or recording. A retry will create fresh, temporary links to the saved files."
     elif terms & {"speech", "silent", "silence", "audio", "wav", "mp3", "speaker"}:
         reason = "audio"
         message = "Sync 3 couldn’t process the audio. Check the recorded line for clear speech and a supported file format."
@@ -123,4 +124,4 @@ def sync_rejection(response):
         reason,
         ",".join(sorted(terms)) or "none",
     )
-    return message
+    return reason, message

@@ -126,6 +126,8 @@ export function running(r: Run) {
 function label(r: Run) {
   if (running(r)) return r.state === "queued" ? "Queued" : "In progress";
   if (r.state === "paused") return "Paused";
+  if (r.state === "sync_rejected" || r.state === "sync_review")
+    return "Lip sync stopped";
   if (!r.current || r.state === "superseded" || r.state === "archived")
     return "Earlier version";
   if (r.state === "awaiting_approval") return "Needs review";
@@ -216,7 +218,10 @@ type Props = {
   editOpening: () => void;
   compare: () => void;
   preview: () => void;
-  control: (run: Run, action: "pause" | "resume" | "approve") => void;
+  control: (
+    run: Run,
+    action: "pause" | "resume" | "approve" | "retry-sync",
+  ) => void;
 };
 
 export function Review({
@@ -347,7 +352,7 @@ export function Review({
               <span role="status">
                 {running(run) ? (
                   <Loader2 size={14} className="cz-spin" />
-                ) : run.state === "paused" ? (
+                ) : run.state === "paused" || run.state.startsWith("sync_") ? (
                   <CircleAlert size={14} />
                 ) : run === awaiting ? (
                   <Clock3 size={14} />
@@ -355,6 +360,32 @@ export function Review({
                 {label(run)}
               </span>
             </header>
+            {(run.state === "sync_review" || run.state === "sync_rejected") && (
+              <div className="cz-progress">
+                <p role="alert">{run.error}</p>
+                {run.state === "sync_rejected" && !!run.current && (
+                  <>
+                    <p>
+                      Retrying uses provider credits and keeps completed work.{" "}
+                      {run.line_test
+                        ? "This test stops after the first line."
+                        : run.comparison
+                          ? "This comparison stops after Scene 1."
+                          : run.approved_at
+                            ? "This continues your approved episode."
+                            : "The preview will stop for your approval."}
+                    </p>
+                    <button
+                      className="cz-primary"
+                      disabled={busy || !!active}
+                      onClick={() => control(run, "retry-sync")}
+                    >
+                      <Play size={15} /> Retry lip sync
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
             {(running(run) || run.state === "paused") && (
               <div className="cz-progress">
                 <p aria-live="polite">{run.error || run.step}</p>

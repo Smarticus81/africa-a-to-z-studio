@@ -10,11 +10,25 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, Field
 
+from . import sync_media
 from .sync_errors import sync_rejection
 
 
 class ProductionError(Exception):
     pass
+
+
+class SyncRejected(ProductionError):
+    """A terminal validation error. Re-polling the same receipt cannot fix it."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+        self.state = (
+            "sync_rejected"
+            if reason in {"media_delivery", "billing"}
+            else "sync_review"
+        )
 
 
 class VoicePlanError(ProductionError):
@@ -131,16 +145,25 @@ def diagnose_sync_receipt(receipt):
             url, headers={"Authorization": "Key " + os.environ["FAL_KEY"]}, timeout=12
         )
         if res.status_code == 422:
-            return sync_rejection(res)
+            return reject_sync(res, receipt)
         logger.warning("Sync 3 result lookup HTTP %d", res.status_code)
     except (httpx.HTTPError, ProductionError, OSError, ValueError, KeyError, TypeError):
         logger.warning("Sync 3 result lookup unavailable")
     return None
 
 
-def checked_fal(response, model, stage):
+def reject_sync(response, receipt=None):
+    error = SyncRejected(*sync_rejection(response))
+    if receipt and receipt.is_file():
+        data = json_file(receipt)
+        data["rejection"] = {"reason": error.reason, "message": str(error)}
+        save_json(receipt, data)
+    return error
+
+
+def checked_fal(response, model, stage, receipt=None):
     if response.status_code == 422 and model in {SYNC_PORTRAIT, SYNC_VIDEO}:
-        raise ProductionError(sync_rejection(response))
+        raise reject_sync(response, receipt)
     return checked(response, stage)
 
 
@@ -464,22 +487,37 @@ def fal_request(model, payload, receipt, tick):
                 "A fal submission was interrupted before its receipt arrived. Check fal request history before starting a new production."
             )
         tick()
-        pending.touch()
+        keys = []
+        if model in {SYNC_PORTRAIT, SYNC_VIDEO}:
+            try:
+                payload, keys = sync_media.stage(payload)
+            except sync_media.MediaLinkError as exc:
+                raise ProductionError(str(exc)) from None
+        try:
+            tick()
+            pending.touch()
+        except Exception:
+            sync_media.release(keys)
+            raise
         res = httpx.post(
             "https://queue.fal.run/" + model, headers=headers, json=payload, timeout=120
         )
         if 400 <= res.status_code < 500:
             pending.unlink(missing_ok=True)
+            sync_media.release(keys)
         data = checked_fal(res, model, "fal submission").json()
         save_json(
             receipt,
             {
                 "status": queue_url(data["status_url"]),
                 "result": queue_url(data["response_url"]),
+                **({"temporary": keys} if keys else {}),
             },
         )
         pending.unlink(missing_ok=True)
     urls = json_file(receipt)
+    if "rejection" in urls:
+        raise SyncRejected(**urls["rejection"])
     for _ in range(720):
         tick()
         res = httpx.get(queue_url(urls["status"]), headers=headers, timeout=45)
@@ -498,11 +536,11 @@ def fal_request(model, payload, receipt, tick):
         raise ProductionError(
             "The video provider is still working. Resume to check the same request."
         )
-    return checked_fal(
-        httpx.get(queue_url(urls["result"]), headers=headers, timeout=90),
-        model,
-        "fal result for " + model,
-    ).json()
+    result = httpx.get(queue_url(urls["result"]), headers=headers, timeout=90)
+    if "temporary" in urls and (result.is_success or result.status_code == 422):
+        sync_media.release(urls.pop("temporary"))
+        save_json(receipt, urls)
+    return checked_fal(result, model, "fal result for " + model, receipt).json()
 
 
 def fal_result(model, payload, receipt, kind, tick):
