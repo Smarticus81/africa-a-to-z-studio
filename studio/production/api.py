@@ -20,6 +20,9 @@ from .providers import (
     clone_voice,
     editor,
     missing_services,
+    voice_headers,
+    voice_key,
+    voice_result,
 )
 
 
@@ -258,7 +261,7 @@ def register(app, store):
             raise HTTPException(
                 422, "Confirm the speaker’s permission to create and use this voice."
             )
-        if not os.getenv("ELEVENLABS_API_KEY"):
+        if not voice_key():
             raise HTTPException(
                 503, "Connect the voice studio in Railway before enrolling a voice."
             )
@@ -328,22 +331,20 @@ def register(app, store):
     def verify(voice: str):
         import httpx
 
-        from .providers import checked, voice_headers
-
         with store.connect() as db:
             row = db.execute(
                 "SELECT provider_id FROM narrators WHERE id=?", (voice,)
             ).fetchone()
             if not row:
                 raise KeyError("Voice not found.")
-            res = checked(
+            res = voice_result(
                 httpx.get(
                     "https://api.elevenlabs.io/v1/voices/" + row[0],
                     headers=voice_headers(),
                     timeout=30,
                 ),
                 "Voice verification",
-            ).json()
+            )
             verification = res.get("voice_verification") or {}
             if (
                 verification.get("requires_verification") is False

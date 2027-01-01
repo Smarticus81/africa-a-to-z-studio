@@ -9,6 +9,7 @@ import time
 from .providers import (
     ProductionError,
     atomic_file,
+    check_voice_account,
     fal_asset,
     json_file,
     media_uri,
@@ -432,7 +433,25 @@ def work(store):
         run_jobs(store)
 
 
+def diagnose_paused_narration(store):
+    """Upgrade legacy errors once, without starting a render or sending a script."""
+    legacy_error = "Narration returned HTTP 401. Check the provider account, credits and configured model."
+    with store.connect() as db:
+        paused = db.execute(
+            "SELECT 1 FROM productions WHERE state='paused' AND error=? LIMIT 1",
+            (legacy_error,),
+        ).fetchone()
+    if paused:
+        message = check_voice_account()
+        with store.connect() as db:
+            db.execute(
+                "UPDATE productions SET error=? WHERE state='paused' AND error=?",
+                (message, legacy_error),
+            )
+
+
 def run_jobs(store):
+    diagnose_paused_narration(store)
     with store.connect() as db:
         db.execute("UPDATE productions SET state='queued' WHERE state='working'")
     while True:

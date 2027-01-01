@@ -2,6 +2,7 @@
 
 import base64
 import json
+import logging
 import os
 from typing import Literal
 from urllib.parse import urlparse
@@ -12,6 +13,20 @@ from pydantic import BaseModel, Field
 
 class ProductionError(Exception):
     pass
+
+
+logger = logging.getLogger(__name__)
+
+
+def voice_key():
+    """Accept a key copied from a dashboard, .env assignment, or HTTP header."""
+    key = os.getenv("ELEVENLABS_API_KEY", "").strip()
+    for prefix in ("ELEVENLABS_API_KEY=", "xi-api-key:", "Bearer "):
+        if key.lower().startswith(prefix.lower()):
+            key = key[len(prefix) :].strip()
+    if len(key) >= 2 and key[0] == key[-1] and key[0] in {"'", '"'}:
+        key = key[1:-1].strip()
+    return key
 
 
 class Scene(BaseModel):
@@ -41,7 +56,7 @@ def missing_services():
             ("voice studio", "ELEVENLABS_API_KEY"),
             ("video renderer", "FAL_KEY"),
         ]
-        if not os.getenv(key)
+        if not (voice_key() if key == "ELEVENLABS_API_KEY" else os.getenv(key))
     ]
 
 
@@ -100,7 +115,140 @@ def plan_cut(script, short, feedback=None):
 
 
 def voice_headers():
-    return {"xi-api-key": os.environ["ELEVENLABS_API_KEY"]}
+    key = voice_key()
+    if not key or not key.isascii() or not key.isprintable() or " " in key:
+        raise ProductionError(
+            "Enter the ElevenLabs secret key in Railway’s ELEVENLABS_API_KEY field, then apply the changes."
+        )
+    return {"xi-api-key": key}
+
+
+def voice_error(response, operation):
+    """Only surface known reasons. Provider messages can include secrets and script text."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = {}
+    detail = body.get("detail", body) if isinstance(body, dict) else {}
+    if not isinstance(detail, dict):
+        detail = {}
+    permission = {
+        "Narration": "Text to Speech",
+        "Voice enrollment": "Voices write",
+        "Voice verification": "Voices read",
+        "Account check": "User read",
+    }[operation]
+    messages = {
+        "key": "ElevenLabs rejected the API key. Copy an active ElevenLabs key into ELEVENLABS_API_KEY in Railway and apply the changes.",
+        "permission": f"In ElevenLabs, allow {permission} on the API key used by this studio.",
+        "quota": "ElevenLabs has reached a credit limit. Check the key’s spending cap and the workspace’s remaining credits.",
+        "voice": "This narrator is unavailable to the ElevenLabs account. Check voice access and speaker verification.",
+        "model": "This ElevenLabs account cannot use the selected speech model. Check STUDIO_SPEECH_MODEL in Railway.",
+        "plan": "ElevenLabs requires a different plan for this request. Check the account’s API access.",
+        "activity": "ElevenLabs flagged unusual activity and blocked this request. Review the account with ElevenLabs support.",
+        "rate": "ElevenLabs is limiting requests. Wait a moment before trying again.",
+        "access": "ElevenLabs denied access. Check the key’s workspace and any IP restrictions.",
+        "unauthorized": f"ElevenLabs could not authorize {operation.lower()}. Check ELEVENLABS_API_KEY and its {permission} permission.",
+        "other": f"ElevenLabs could not complete {operation.lower()}. Check the request in the ElevenLabs dashboard.",
+    }
+    categories = {
+        "key": {
+            "invalid_api_key",
+            "missing_api_key",
+            "invalid_authorization_header",
+            "api_key_disabled",
+        },
+        "permission": {
+            "missing_permissions",
+            "insufficient_permissions",
+            "missing_permission",
+        },
+        "quota": {
+            "quota_exceeded",
+            "insufficient_credits",
+            "credit_limit_exceeded",
+            "api_key_quota_exceeded",
+        },
+        "voice": {
+            "voice_access_denied",
+            "voice_not_found",
+            "voice_not_allowed",
+            "voice_not_verified",
+        },
+        "model": {
+            "model_access_denied",
+            "model_not_found",
+            "invalid_model_id",
+            "model_not_allowed",
+        },
+        "plan": {
+            "subscription_required",
+            "feature_not_available",
+            "paid_plan_required",
+        },
+        "activity": {"detected_unusual_activity", "unusual_activity"},
+        "rate": {"rate_limit_exceeded", "concurrent_limit_exceeded"},
+        "access": {"workspace_access_denied", "ip_not_allowed"},
+    }
+    status = response.status_code
+    category = {401: "unauthorized", 403: "access", 402: "quota", 429: "rate"}.get(
+        status, "other"
+    )
+    for code in (detail.get("code"), detail.get("status")):
+        match = next(
+            (
+                name
+                for name, codes in categories.items()
+                if isinstance(code, str) and code in codes
+            ),
+            None,
+        )
+        if match:
+            category = match
+            break
+    logger.warning("ElevenLabs %s HTTP %d reason=%s", operation, status, category)
+    return category, f"{messages[category]} (HTTP {status})"
+
+
+def voice_result(response, operation):
+    if response.is_error:
+        _, message = voice_error(response, operation)
+        raise ProductionError(message)
+    return response.json()
+
+
+def check_voice_account():
+    """Diagnose an earlier 401 without synthesis or requiring additional key scopes."""
+    try:
+        response = httpx.get(
+            "https://api.elevenlabs.io/v1/user/subscription",
+            headers=voice_headers(),
+            timeout=8,
+        )
+        if response.is_error:
+            category, message = voice_error(response, "Account check")
+            if category in {"key", "activity", "quota"}:
+                return message
+            # A speech-only key may be valid even when subscription lookup is denied.
+            return "ElevenLabs declined narration. Check the key’s Text to Speech permission and credit limit, then resume for a detailed response."
+        account = response.json()
+        if account.get("status") == "free_disabled":
+            logger.warning("ElevenLabs account check reason=free_disabled")
+            return "ElevenLabs disabled free usage on this account. Contact ElevenLabs support to restore access before resuming."
+        if (
+            account["character_count"] >= account["character_limit"]
+            and account.get("allowed_to_extend_character_limit") is False
+        ):
+            logger.warning("ElevenLabs account check reason=quota")
+            return "ElevenLabs has used all available credits. Restore credits before resuming production."
+        logger.warning("ElevenLabs account check reason=authenticated")
+        return "ElevenLabs accepted the account key. Check its Text to Speech permission and credit limit, then resume production."
+    except ProductionError as exc:
+        logger.warning("ElevenLabs account check reason=key_format")
+        return str(exc)
+    except (httpx.HTTPError, AttributeError, KeyError, TypeError, ValueError):
+        logger.warning("ElevenLabs account check reason=unavailable")
+        return "ElevenLabs declined narration. The account check is unavailable. Resume production to retry."
 
 
 def clone_voice(name, audio, filename, mime):
@@ -114,7 +262,7 @@ def clone_voice(name, audio, filename, mime):
         files={"files": (filename, audio, mime)},
         timeout=180,
     )
-    return checked(response, "Voice enrollment").json()
+    return voice_result(response, "Voice enrollment")
 
 
 def narrate(text, voice_id):
@@ -133,7 +281,7 @@ def narrate(text, voice_id):
             },
         },
     )
-    data = checked(res, "Narration").json()
+    data = voice_result(res, "Narration")
     alignment = data.get("alignment") or data.get("normalized_alignment")
     if not alignment or not alignment.get("characters"):
         raise ProductionError(
