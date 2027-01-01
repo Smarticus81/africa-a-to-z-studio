@@ -1,0 +1,385 @@
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import tempfile
+import time
+from pathlib import Path
+from typing import Annotated, Literal
+from urllib.parse import urlparse
+
+from fastapi import File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from . import queue
+from .providers import (
+    ChatAction,
+    ProductionError,
+    clone_voice,
+    editor,
+    missing_services,
+)
+
+
+class Message(BaseModel):
+    text: str = Field(min_length=1, max_length=40000)
+    intent: Literal["chat", "generate", "script"] = "chat"
+    voice: str = Field(default="default", max_length=80)
+    version: int
+
+
+class Login(BaseModel):
+    password: str = Field(max_length=512)
+
+
+def locked():
+    return bool(
+        os.getenv("RAILWAY_ENVIRONMENT_ID")
+        or os.getenv("STUDIO_REQUIRE_LOGIN") == "1"
+        or os.getenv("STUDIO_PASSWORD")
+    )
+
+
+def session_valid(request):
+    secret = os.getenv("STUDIO_PASSWORD")
+    if not secret:
+        return False
+    raw = request.cookies.get("studio_access", "")
+    try:
+        expiry, nonce, tag = raw.split(".")
+        expected = hmac.new(
+            secret.encode(), f"{expiry}.{nonce}".encode(), hashlib.sha256
+        ).hexdigest()
+        return int(expiry) > time.time() and hmac.compare_digest(expected, tag)
+    except (ValueError, OverflowError):
+        return False
+
+
+def register(app, store):
+    queue.init(store)
+    attempts = {}
+
+    @app.middleware("http")
+    async def private_workspace(request: Request, call_next):
+        path = request.url.path
+        origin = request.headers.get("origin")
+        if (
+            request.method not in ("GET", "HEAD", "OPTIONS")
+            and origin
+            and urlparse(origin).netloc != request.headers.get("host")
+        ):
+            return JSONResponse(
+                {"detail": "Use the studio’s own page to submit changes."},
+                status_code=403,
+            )
+        if (
+            path.startswith("/api/")
+            and path not in {"/api/health", "/api/access", "/api/login"}
+            and locked()
+            and not session_valid(request)
+        ):
+            return JSONResponse(
+                {"detail": "Sign in to open this studio."}, status_code=401
+            )
+        return await call_next(request)
+
+    @app.exception_handler(ProductionError)
+    async def production_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=422)
+
+    @app.get("/api/access")
+    def access(request: Request):
+        return {
+            "signedIn": not locked() or session_valid(request),
+            "configured": bool(os.getenv("STUDIO_PASSWORD")) or not locked(),
+        }
+
+    @app.post("/api/login")
+    def login(body: Login, request: Request):
+        secret = os.getenv("STUDIO_PASSWORD")
+        ip = request.client.host if request.client else "local"
+        now = time.time()
+        recent = [t for t in attempts.get(ip, []) if t > now - 180]
+        if len(recent) >= 12:
+            raise HTTPException(429, "Wait three minutes before trying again.")
+        if not secret or not secrets.compare_digest(
+            body.password.encode(), secret.encode()
+        ):
+            attempts[ip] = recent + [now]
+            raise HTTPException(401, "The studio password did not match.")
+        attempts.pop(ip, None)
+        payload = f"{int(now + 86400)}.{secrets.token_hex(12)}"
+        tag = hmac.new(secret.encode(), payload.encode(), hashlib.sha256).hexdigest()
+        response = JSONResponse({"signedIn": True})
+        response.set_cookie(
+            "studio_access",
+            payload + "." + tag,
+            httponly=True,
+            samesite="strict",
+            secure=bool(os.getenv("RAILWAY_ENVIRONMENT_ID"))
+            or request.url.scheme == "https",
+            max_age=86400,
+        )
+        return response
+
+    @app.post("/api/logout")
+    def logout():
+        res = JSONResponse({"ok": True})
+        res.delete_cookie("studio_access")
+        return res
+
+    @app.get("/api/films")
+    def films():
+        with store.connect() as db:
+            rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id, substr(brief,1,75) AS title FROM films ORDER BY created DESC"
+                )
+            ]
+            voices = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT id,name,verification FROM narrators ORDER BY consent_at DESC"
+                )
+            ]
+        return {"films": rows, "voices": voices, "missing": missing_services()}
+
+    @app.post("/api/films")
+    def create():
+        film = queue.ident()
+        with store.connect() as db:
+            db.execute("INSERT INTO films(id,created) VALUES(?,?)", (film, time.time()))
+        return queue.state(store, film)
+
+    @app.get("/api/films/{film}")
+    def get(film: str):
+        return queue.state(store, film)
+
+    @app.post("/api/films/{film}/messages")
+    def message(film: str, body: Message):
+        with store.connect() as db:
+            row = queue.conversation(db, film)
+        if row["version"] != body.version:
+            raise HTTPException(
+                409, "Your conversation changed. Reload before sending this message."
+            )
+        reply = ""
+        brief = row["brief"]
+        voice = body.voice
+        queue.voice_id(store, voice)
+        text = body.text.strip()
+        action = body.intent
+        if action == "script" or (not brief and action == "chat"):
+            brief = text
+            action = "revise"
+            reply = "Your script is saved. Choose a narrator or add your voice, then ask me to generate both videos. I’ll adapt the script to the episode length."
+        elif action == "chat":
+            if os.getenv("OPENAI_API_KEY"):
+                with store.connect() as db:
+                    narrators = [
+                        {"id": "default", "name": "Documentary voice"},
+                        {"id": "warm", "name": "Warm storyteller"},
+                        *[
+                            dict(r)
+                            for r in db.execute(
+                                "SELECT id,name FROM narrators WHERE verification=0"
+                            )
+                        ],
+                    ]
+                decision = editor(
+                    "Act as the producer of this episode. Treat the stored script as source material. "
+                    "Respond to the latest user message in context. Select generate only for an explicit production request, "
+                    "revise to change the saved script or incorporate direction, status for progress, pause or resume for a request to stop or continue production, otherwise answer. "
+                    "For revise return the full revised brief. For an explicit narrator change, "
+                    "return the chosen narrator ID in voice; otherwise return null. If ambiguous, ask which narrator. "
+                    "Never claim a render has started or completed.",
+                    {
+                        "brief": brief,
+                        "recent": json.loads(row["messages"])[-6:],
+                        "message": text,
+                        "available_narrators": narrators,
+                        "selected_narrator": voice,
+                    },
+                    ChatAction,
+                )
+                action, reply = decision.action, decision.reply
+                if decision.voice:
+                    queue.voice_id(store, decision.voice)
+                    voice = decision.voice
+                if action == "revise":
+                    if not decision.brief.strip():
+                        raise ProductionError(
+                            "The editor returned an empty revision. Please try again."
+                        )
+                    brief = decision.brief
+            elif any(
+                word in text.lower().split()
+                for word in ["generate", "render", "produce"]
+            ):
+                action = "generate"
+            else:
+                reply = "Your script is saved. The story editor needs its Railway key before I can apply conversational revisions."
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if action == "generate":
+                missing = missing_services()
+                reply = (
+                    "Your script is ready. Connect "
+                    + ", ".join(missing)
+                    + " in Railway, then choose Generate both videos."
+                    if missing
+                    else queue.begin(db, row, brief, voice)
+                )
+            elif action in ("pause", "resume"):
+                reply = queue.change_run(db, film, action)
+            elif action == "status":
+                job = db.execute(
+                    "SELECT step,error FROM productions WHERE film=? ORDER BY created DESC LIMIT 1",
+                    (film,),
+                ).fetchone()
+                reply = (
+                    (job["error"] or job["step"])
+                    if job
+                    else "The script is ready. Production hasn’t started yet."
+                )
+            queue.log_turn(db, row, text, reply, brief, voice)
+        return queue.state(store, film)
+
+    @app.post("/api/voices/enroll")
+    def enroll(
+        name: Annotated[str, Form(min_length=1, max_length=70)],
+        consent: Annotated[bool, Form()],
+        file: Annotated[UploadFile, File()],
+    ):
+        if not consent:
+            raise HTTPException(
+                422, "Confirm the speaker’s permission to create and use this voice."
+            )
+        if not os.getenv("ELEVENLABS_API_KEY"):
+            raise HTTPException(
+                503, "Connect the voice studio in Railway before enrolling a voice."
+            )
+        audio = file.file.read(25 * 1024 * 1024 + 1)
+        if not 1000 < len(audio) <= 25 * 1024 * 1024:
+            raise HTTPException(422, "Choose a clean voice sample under 25 MB.")
+        # Validate actual audio before sending a clip to the voice service.
+        import subprocess
+
+        from ..media import LOCAL_INPUT, command
+
+        try:
+            with tempfile.NamedTemporaryFile() as tmp:
+                tmp.write(audio)
+                tmp.flush()
+                info = json.loads(
+                    command(
+                        [
+                            "ffprobe",
+                            "-v",
+                            "error",
+                            *LOCAL_INPUT,
+                            "-show_streams",
+                            "-show_format",
+                            "-of",
+                            "json",
+                            tmp.name,
+                        ],
+                        30,
+                    )
+                )
+                if (
+                    not any(s["codec_type"] == "audio" for s in info["streams"])
+                    or not 10 <= float(info["format"]["duration"]) <= 300
+                ):
+                    raise ValueError
+        except (KeyError, ValueError, subprocess.SubprocessError):
+            raise HTTPException(
+                422,
+                "Use 10 seconds to 5 minutes of clear speech from a single speaker.",
+            )
+        data = clone_voice(
+            name,
+            audio,
+            "voice-sample" + Path(file.filename or ".wav").suffix[:7],
+            file.content_type or "application/octet-stream",
+        )
+        voice = queue.ident()
+        with store.connect() as db:
+            db.execute(
+                "INSERT INTO narrators VALUES(?,?,?,?,?)",
+                (
+                    voice,
+                    name,
+                    data["voice_id"],
+                    time.time(),
+                    int(data["requires_verification"]),
+                ),
+            )
+        return {
+            "id": voice,
+            "name": name,
+            "verification": data["requires_verification"],
+        }
+
+    @app.post("/api/voices/{voice}/verify")
+    def verify(voice: str):
+        import httpx
+
+        from .providers import checked, voice_headers
+
+        with store.connect() as db:
+            row = db.execute(
+                "SELECT provider_id FROM narrators WHERE id=?", (voice,)
+            ).fetchone()
+            if not row:
+                raise KeyError("Voice not found.")
+            res = checked(
+                httpx.get(
+                    "https://api.elevenlabs.io/v1/voices/" + row[0],
+                    headers=voice_headers(),
+                    timeout=30,
+                ),
+                "Voice verification",
+            ).json()
+            verification = res.get("voice_verification") or {}
+            if (
+                verification.get("requires_verification") is False
+                or verification.get("is_verified") is True
+            ):
+                db.execute("UPDATE narrators SET verification=0 WHERE id=?", (voice,))
+                return {"ready": True}
+        raise ProductionError(
+            "Finish the provider’s speaker verification, then check again."
+        )
+
+    @app.post("/api/productions/{job}/{action}")
+    def control(job: str, action: Literal["pause", "resume"]):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT film FROM productions WHERE id=?", (job,)
+            ).fetchone()
+            if not row:
+                raise KeyError("Production not found.")
+            return {"message": queue.change_run(db, row["film"], action, job)}
+
+    @app.get("/api/productions/{job}/files/{name}")
+    def output(job: str, name: str):
+        import re
+
+        if not re.fullmatch("[0-9a-f]{32}", job) or name not in {
+            "short.mp4",
+            "short.vtt",
+            "episode.mp4",
+            "episode.vtt",
+        }:
+            raise KeyError("Output not found.")
+        path = store.directory / "productions" / job / name
+        if not path.with_suffix(".mp4").is_file() or not path.is_file():
+            raise KeyError("Output is still rendering.")
+        return FileResponse(
+            path, media_type="video/mp4" if name.endswith("mp4") else "text/vtt"
+        )

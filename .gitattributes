@@ -1,0 +1,2 @@
+# Preserve the bundled upstream license verbatim, including its whitespace.
+public/fonts/LICENSE.txt -whitespace

@@ -1,0 +1,744 @@
+import { useEffect, useRef, useState } from "react";
+import {
+  ArrowDownToLine,
+  ArrowRight,
+  AudioLines,
+  Check,
+  ChevronDown,
+  CircleHelp,
+  Clapperboard,
+  FileText,
+  Film,
+  Loader2,
+  LockKeyhole,
+  Menu,
+  Mic,
+  Plus,
+  Settings2,
+  Video,
+  X,
+} from "lucide-react";
+import "./chat.css";
+
+type Voice = { id: string; name: string; verification: number };
+type Run = {
+  id: string;
+  state: string;
+  step: string;
+  error: string | null;
+  outputs: string[];
+};
+type FilmState = {
+  id: string;
+  brief: string;
+  voice: string;
+  version: number;
+  messages: { role: string; text: string }[];
+  runs: Run[];
+};
+type Catalog = {
+  films: { id: string; title: string }[];
+  voices: Voice[];
+  missing: string[];
+};
+type Access = { signedIn: boolean; configured: boolean };
+
+async function request<T>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<T> {
+  const upload = body instanceof FormData;
+  const response = await fetch("/api/" + path, {
+    method,
+    headers:
+      body && !upload ? { "Content-Type": "application/json" } : undefined,
+    body: upload ? body : body ? JSON.stringify(body) : undefined,
+  });
+  const result = await response.json();
+  if (!response.ok)
+    throw Error(
+      typeof result.detail === "string"
+        ? result.detail
+        : "The request could not be completed.",
+    );
+  return result;
+}
+function Mark() {
+  return (
+    <span className="cz-mark" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+}
+function Output({ run, name }: { run: Run; name: string }) {
+  const root = "/api/productions/" + run.id + "/files/" + name;
+  return (
+    <article className={"cz-output " + name}>
+      <video controls preload="metadata" playsInline src={root + ".mp4"}>
+        <track
+          kind="captions"
+          src={root + ".vtt"}
+          label="Narration"
+          srcLang="und"
+        />
+      </video>
+      <div>
+        <strong>
+          {name === "short" ? "Vertical preview" : "Full episode"}
+        </strong>
+        <a href={root + ".mp4"} download={name + ".mp4"}>
+          <ArrowDownToLine size={15} /> MP4
+        </a>
+        <a href={root + ".vtt"} download>
+          Captions
+        </a>
+      </div>
+    </article>
+  );
+}
+
+export function ChatStudio() {
+  const [access, setAccess] = useState<Access | null>(null);
+  const [password, setPassword] = useState("");
+  const [catalog, setCatalog] = useState<Catalog>({
+    films: [],
+    voices: [],
+    missing: [],
+  });
+  const [film, setFilm] = useState<FilmState | null>(null);
+  const [text, setText] = useState("");
+  const [voice, setVoice] = useState("default");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [modal, setModal] = useState<"" | "voice" | "setup" | "script">("");
+  const [voiceName, setVoiceName] = useState("");
+  const [sample, setSample] = useState<File | null>(null);
+  const [consent, setConsent] = useState(false);
+  const [sidebar, setSidebar] = useState(false);
+  const [scriptEdit, setScriptEdit] = useState("");
+  const input = useRef<HTMLTextAreaElement>(null);
+  const file = useRef<HTMLInputElement>(null);
+  const bottom = useRef<HTMLDivElement>(null);
+  const currentFilm = useRef<string | null>(null);
+  function openFilm(value: FilmState) {
+    currentFilm.current = value.id;
+    setFilm(value);
+    setVoice(value.voice);
+    setText("");
+    setSidebar(false);
+    localStorage.setItem("az.recent", value.id);
+  }
+  async function refresh() {
+    const data = await request<Catalog>("films");
+    setCatalog(data);
+    return data;
+  }
+  async function boot() {
+    const a = await request<Access>("access");
+    setAccess(a);
+    if (!a.signedIn) return;
+    const data = await refresh();
+    const last =
+      data.films.find((f) => f.id === localStorage.getItem("az.recent")) ||
+      data.films[0];
+    if (last) openFilm(await request<FilmState>("films/" + last.id));
+  }
+  async function task(fn: () => Promise<void>) {
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+  useEffect(() => {
+    boot().catch((e) => setError(e.message));
+  }, []);
+  const active = film?.runs.some(
+    (r) => r.state === "queued" || r.state === "working",
+  );
+  useEffect(() => {
+    if (!active || !film) return;
+    const id = film.id;
+    let live = true;
+    const handle = setInterval(
+      () =>
+        request<FilmState>("films/" + id)
+          .then((state) => {
+            if (live && currentFilm.current === id) setFilm(state);
+          })
+          .catch((e) => {
+            if (live) setError(e.message);
+          }),
+      3000,
+    );
+    return () => {
+      live = false;
+      clearInterval(handle);
+    };
+  }, [active, film?.id]);
+  useEffect(() => {
+    if (film?.messages.length)
+      bottom.current?.scrollIntoView({ block: "nearest" });
+  }, [film?.messages.length]);
+  async function send(
+    message: string,
+    intent: "chat" | "script" | "generate" = "chat",
+  ) {
+    if (!message.trim()) return;
+    await task(async () => {
+      let selected = film;
+      if (!selected) {
+        selected = await request<FilmState>("films", "POST");
+        currentFilm.current = selected.id;
+        setFilm(selected);
+        localStorage.setItem("az.recent", selected.id);
+      }
+      const next = await request<FilmState>(
+        "films/" + selected.id + "/messages",
+        "POST",
+        { text: message, voice, intent, version: selected.version },
+      );
+      setFilm(next);
+      setVoice(next.voice);
+      setText("");
+      setModal("");
+      await refresh();
+    });
+  }
+  const status = (
+    <div className="cz-error" role="alert">
+      {error}
+      <button onClick={() => setError("")} aria-label="Dismiss">
+        <X size={15} />
+      </button>
+    </div>
+  );
+  if (!access || !access.signedIn)
+    return (
+      <main className="cz-gate">
+        <div>
+          <Mark />
+          <h1>Africa A to Z Studio</h1>
+          {!access ? (
+            <p>Opening the studio…</p>
+          ) : access.configured ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                task(async () => {
+                  await request("login", "POST", { password });
+                  setPassword("");
+                  await boot();
+                });
+              }}
+            >
+              <label>
+                Studio password
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
+              </label>
+              <button className="cz-primary" disabled={busy}>
+                Open studio <ArrowRight size={16} />
+              </button>
+            </form>
+          ) : (
+            <p>
+              Set <code>STUDIO_PASSWORD</code> in the service’s Railway
+              variables to open your private studio.
+            </p>
+          )}
+          {error && status}
+        </div>
+      </main>
+    );
+  return (
+    <div className="chat-studio">
+      <aside className={"cz-sidebar " + (sidebar ? "show" : "")}>
+        <div className="cz-brand">
+          <Mark />
+          <div>
+            Africa A to Z<small>Production studio</small>
+          </div>
+          <button
+            className="cz-mobile"
+            onClick={() => setSidebar(false)}
+            aria-label="Close navigation"
+          >
+            <X />
+          </button>
+        </div>
+        <button
+          className="cz-new"
+          disabled={busy}
+          onClick={() => {
+            currentFilm.current = null;
+            setFilm(null);
+            setText("");
+            setVoice("default");
+            setError("");
+            setSidebar(false);
+            input.current?.focus();
+          }}
+        >
+          <Plus size={17} />
+          New production
+        </button>
+        <p className="cz-eyebrow">Your productions</p>
+        <nav>
+          {catalog.films.length ? (
+            catalog.films.map((f) => (
+              <button
+                key={f.id}
+                className={f.id === film?.id ? "current" : ""}
+                disabled={busy}
+                onClick={() =>
+                  task(async () => openFilm(await request("films/" + f.id)))
+                }
+              >
+                <Film size={15} />
+                <span>{f.title || "Untitled production"}</span>
+              </button>
+            ))
+          ) : (
+            <small>Your saved scripts appear here.</small>
+          )}
+        </nav>
+        <div className="cz-navfoot">
+          <button onClick={() => setModal("setup")}>
+            <Settings2 size={17} />
+            Studio connections
+          </button>
+          <a href="?view=editor">
+            <Clapperboard size={17} />
+            Storyboard editor
+          </a>
+          {access.configured && (
+            <button
+              onClick={() =>
+                task(async () => {
+                  await request("logout", "POST");
+                  await boot();
+                })
+              }
+            >
+              <LockKeyhole size={16} />
+              Lock studio
+            </button>
+          )}
+        </div>
+      </aside>
+      <section className="cz-main">
+        <header>
+          <div>
+            <button
+              className="cz-mobile"
+              onClick={() => setSidebar(true)}
+              aria-label="Open navigation"
+            >
+              <Menu />
+            </button>
+            <span className="cz-crumb">Workspace</span>
+            <b>/</b>Director’s room
+          </div>
+          <button className="cz-connection" onClick={() => setModal("setup")}>
+            <i className={catalog.missing.length ? "pending" : ""} />
+            {catalog.missing.length ? "Connect services" : "Services connected"}
+          </button>
+        </header>
+        <div className="cz-scroll">
+          <div className="cz-conversation">
+            {!film?.messages.length ? (
+              <section className="cz-welcome">
+                <div className="cz-filmstrip" aria-hidden="true">
+                  <b />
+                  <b />
+                  <b />
+                  <b />
+                </div>
+                <p className="cz-eyebrow">Director’s room</p>
+                <h1>
+                  What’s your <em>story?</em>
+                </h1>
+                <p>
+                  Paste your script and choose a voice. Your producer will
+                  create two cuts from the same story.
+                </p>
+                <div className="cz-formats">
+                  <span>
+                    <Film size={18} />
+                    <strong>Full episode</strong>
+                    <small>6–8 min · Landscape</small>
+                  </span>
+                  <span>
+                    <Video size={18} />
+                    <strong>Shorts & Reels</strong>
+                    <small>15–30 sec · Vertical</small>
+                  </span>
+                </div>
+              </section>
+            ) : (
+              <>
+                <div className="cz-thread-heading">
+                  <p className="cz-eyebrow">Production</p>
+                  <h1>
+                    {film.brief.trim().split("\n")[0].slice(0, 65) ||
+                      "Your episode"}
+                  </h1>
+                </div>
+                {film.messages.map((m, i) => (
+                  <article className={"cz-message " + m.role} key={i}>
+                    <div className="cz-speaker">
+                      {m.role === "user" ? (
+                        <span className="cz-initial">Y</span>
+                      ) : (
+                        <Mark />
+                      )}
+                      {m.role === "user" ? "You" : "Studio producer"}
+                    </div>
+                    <p>{m.text}</p>
+                  </article>
+                ))}
+                {film.runs.map((r) => (
+                  <section key={r.id} className="cz-run" aria-live="polite">
+                    <div className="cz-runhead">
+                      {r.state === "ready" ? (
+                        <Check />
+                      ) : r.state === "paused" ? (
+                        <CircleHelp />
+                      ) : (
+                        <Loader2 className="cz-spin" />
+                      )}
+                      <strong>{r.step}</strong>
+                      <small>{r.state}</small>
+                    </div>
+                    {r.error && <p>{r.error}</p>}
+                    <div className="cz-results">
+                      {["short", "episode"]
+                        .filter((n) => r.outputs.includes(n + ".mp4"))
+                        .map((n) => (
+                          <Output key={n} run={r} name={n} />
+                        ))}
+                    </div>
+                    {(r.state === "working" || r.state === "queued") && (
+                      <button
+                        className="cz-light"
+                        disabled={busy}
+                        onClick={() =>
+                          task(async () => {
+                            await request(
+                              "productions/" + r.id + "/pause",
+                              "POST",
+                            );
+                            setFilm(await request("films/" + film.id));
+                          })
+                        }
+                      >
+                        Pause production
+                      </button>
+                    )}
+                    {r.state === "paused" && (
+                      <button
+                        className="cz-light"
+                        disabled={busy}
+                        onClick={() =>
+                          task(async () => {
+                            await request(
+                              "productions/" + r.id + "/resume",
+                              "POST",
+                            );
+                            setFilm(await request("films/" + film.id));
+                          })
+                        }
+                      >
+                        Resume production
+                      </button>
+                    )}
+                  </section>
+                ))}
+              </>
+            )}
+            <div ref={bottom} />
+          </div>
+        </div>
+        <div className="cz-inputarea">
+          {error && !modal && status}
+          {film?.brief && (
+            <div className="cz-quick">
+              <button
+                onClick={() => {
+                  setScriptEdit(film.brief);
+                  setModal("script");
+                }}
+              >
+                <FileText size={14} />
+                Edit script
+              </button>
+              <button
+                disabled={busy || active}
+                onClick={() =>
+                  send("Generate the episode and vertical preview.", "generate")
+                }
+              >
+                <Clapperboard size={14} />
+                Generate both videos
+              </button>
+            </div>
+          )}
+          <form
+            className="cz-composer"
+            onSubmit={(e) => {
+              e.preventDefault();
+              send(text);
+            }}
+          >
+            <textarea
+              aria-label="Message the producer"
+              ref={input}
+              value={text}
+              maxLength={40000}
+              placeholder={
+                film?.brief
+                  ? "Message your producer…"
+                  : "Paste your script here…"
+              }
+              onChange={(e) => setText(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                  e.preventDefault();
+                  if (!busy) send(text);
+                }
+              }}
+            />
+            <div className="cz-tools">
+              <button
+                type="button"
+                title="Import a script"
+                onClick={() => file.current?.click()}
+              >
+                <FileText size={16} />
+                <span>Script</span>
+              </button>
+              <input
+                hidden
+                ref={file}
+                type="file"
+                accept=".txt,.md,text/plain"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f)
+                    task(async () => {
+                      if (f.size > 160000)
+                        throw Error("Please choose a shorter text file.");
+                      const value = await f.text();
+                      if (value.length > 40000)
+                        throw Error("Use a script under 40,000 characters.");
+                      setScriptEdit(value);
+                      setModal("script");
+                    });
+                  e.target.value = "";
+                }}
+              />
+              <label className="cz-select">
+                <AudioLines size={17} />
+                <select
+                  aria-label="Narrator voice"
+                  value={voice}
+                  onChange={(e) => {
+                    if (e.target.value === "add") setModal("voice");
+                    else setVoice(e.target.value);
+                  }}
+                >
+                  <option value="default">Documentary voice</option>
+                  <option value="warm">Warm storyteller</option>
+                  {catalog.voices
+                    .filter((v) => !v.verification)
+                    .map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  <option value="add">＋ Add a voice clone…</option>
+                </select>
+                <ChevronDown size={13} />
+              </label>
+              <button
+                className="cz-send"
+                aria-label="Send message"
+                disabled={busy || !text.trim()}
+              >
+                {busy ? (
+                  <Loader2 size={18} className="cz-spin" />
+                ) : (
+                  <ArrowRight size={19} />
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+      {modal && (
+        <div className="cz-overlay">
+          <section
+            className="cz-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={
+              modal === "voice"
+                ? "Add your voice"
+                : modal === "script"
+                  ? "Edit script"
+                  : "Studio connections"
+            }
+          >
+            <button
+              className="cz-close"
+              aria-label="Close"
+              onClick={() => setModal("")}
+            >
+              <X size={20} />
+            </button>
+            {modal === "setup" ? (
+              <>
+                <Settings2 />
+                <h2>Studio connections</h2>
+                <p>
+                  Add your provider keys in Railway’s studio service variables.
+                  Railway restarts the service when you apply the changes.
+                </p>
+                {[
+                  ["story editor", "OPENAI_API_KEY"],
+                  ["voice studio", "ELEVENLABS_API_KEY"],
+                  ["video renderer", "FAL_KEY"],
+                ].map(([service, key]) => (
+                  <div className="cz-provider" key={key}>
+                    <span>
+                      {service}
+                      <code>{key}</code>
+                    </span>
+                    <small>
+                      {catalog.missing.includes(service)
+                        ? "Setup needed"
+                        : "Configured"}
+                    </small>
+                  </div>
+                ))}
+              </>
+            ) : modal === "script" ? (
+              <>
+                <FileText />
+                <h2>Your script</h2>
+                <textarea
+                  aria-label="Edit script text"
+                  value={scriptEdit}
+                  onChange={(e) => setScriptEdit(e.target.value)}
+                  maxLength={40000}
+                />
+                <button
+                  className="cz-primary"
+                  disabled={busy || !scriptEdit.trim()}
+                  onClick={() => send(scriptEdit, "script")}
+                >
+                  Save script
+                </button>
+              </>
+            ) : (
+              <>
+                <Mic />
+                <h2>Add your voice</h2>
+                <p>
+                  Upload 1–3 minutes of clean speech from one speaker.
+                  ElevenLabs uses this sample to create the narrator.
+                </p>
+                <label>
+                  Voice name
+                  <input
+                    value={voiceName}
+                    maxLength={70}
+                    onChange={(e) => setVoiceName(e.target.value)}
+                    placeholder="My narrator"
+                  />
+                </label>
+                <label>
+                  Voice sample
+                  <input
+                    type="file"
+                    accept="audio/*,.m4a,.webm"
+                    onChange={(e) => setSample(e.target.files?.[0] || null)}
+                  />
+                </label>
+                <label className="cz-check">
+                  <input
+                    type="checkbox"
+                    checked={consent}
+                    onChange={(e) => setConsent(e.target.checked)}
+                  />
+                  I have the speaker’s explicit permission to clone this voice
+                  with ElevenLabs and use it in these videos.
+                </label>
+                <button
+                  className="cz-primary"
+                  disabled={busy || !sample || !consent || !voiceName.trim()}
+                  onClick={() =>
+                    task(async () => {
+                      const form = new FormData();
+                      form.set("name", voiceName);
+                      form.set("consent", "true");
+                      form.set("file", sample!);
+                      const v = await request<Voice>(
+                        "voices/enroll",
+                        "POST",
+                        form,
+                      );
+                      await refresh();
+                      setSample(null);
+                      setConsent(false);
+                      if (v.verification)
+                        throw Error(
+                          "ElevenLabs requires speaker verification. Complete it there, then check below.",
+                        );
+                      setVoice(v.id);
+                      setModal("");
+                    })
+                  }
+                >
+                  Create narrator
+                </button>
+                {catalog.voices
+                  .filter((v) => v.verification)
+                  .map((v) => (
+                    <button
+                      className="cz-light"
+                      key={v.id}
+                      onClick={() =>
+                        task(async () => {
+                          await request("voices/" + v.id + "/verify", "POST");
+                          await refresh();
+                          setVoice(v.id);
+                          setModal("");
+                        })
+                      }
+                    >
+                      Check verification for {v.name}
+                    </button>
+                  ))}
+              </>
+            )}
+            {error && status}
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}

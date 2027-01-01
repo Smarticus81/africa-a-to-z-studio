@@ -1,0 +1,605 @@
+.chat-studio,
+.cz-gate {
+  --ink: #222c30;
+  --line: #d9dedb;
+  --accent: #deff86;
+  font-family: Studio, system-ui, sans-serif;
+  color: var(--ink);
+  font-size: 14px;
+}
+.chat-studio {
+  height: 100dvh;
+  display: flex;
+  background: #f6f6ef;
+}
+.chat-studio button,
+.cz-gate button {
+  font: inherit;
+  cursor: pointer;
+}
+.cz-sidebar {
+  width: 246px;
+  background: #18292b;
+  color: #d2e0db;
+  padding: 30px 18px;
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+}
+.cz-brand {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  font:
+    23px Georgia,
+    serif;
+  color: #fffeee;
+}
+.cz-brand small {
+  display: block;
+  font:
+    10px Studio,
+    sans-serif;
+  color: #a8b8b3;
+  margin-top: 5px;
+  letter-spacing: 0.07em;
+}
+.cz-mark {
+  width: 34px;
+  height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  background: var(--accent, #deff86);
+  border-radius: 10px;
+  flex-shrink: 0;
+  transform: rotate(-4deg);
+}
+.cz-mark i {
+  width: 4px;
+  background: #254237;
+  border-radius: 4px;
+  height: 12px;
+  transform: rotate(14deg);
+}
+.cz-mark i:nth-child(2) {
+  height: 22px;
+}
+.cz-mark i:nth-child(3) {
+  height: 15px;
+}
+.cz-sidebar .cz-new {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 1px solid #6c7e73;
+  border-radius: 9px;
+  padding: 11px;
+  margin: 36px 0;
+  color: #f8fbea;
+  background: #2c4240;
+  font-size: 13px;
+}
+.cz-eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.16em;
+  font-size: 10px;
+  color: #677c6c;
+  margin: 0 0 14px;
+}
+.cz-sidebar .cz-eyebrow {
+  color: #aabeb2;
+}
+.cz-sidebar nav {
+  overflow-y: auto;
+  flex: 1;
+}
+.cz-sidebar nav button,
+.cz-navfoot button,
+.cz-navfoot a {
+  display: flex;
+  gap: 9px;
+  align-items: center;
+  color: #d9e2db;
+  font-size: 12px;
+  text-align: left;
+  padding: 12px 8px;
+  border-radius: 6px;
+}
+.cz-sidebar nav small {
+  font-size: 12px;
+  color: #9bb1a7;
+  line-height: 1.7;
+}
+.cz-sidebar nav button:hover,
+.cz-sidebar nav button.current,
+.cz-navfoot button:hover,
+.cz-navfoot a:hover {
+  background: #334946;
+}
+.cz-sidebar nav span {
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.cz-navfoot {
+  display: grid;
+  border-top: 1px solid #3d5450;
+  padding-top: 16px;
+}
+.cz-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+.cz-main > header {
+  height: 66px;
+  padding: 0 32px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--line);
+}
+.cz-main > header > div {
+  display: flex;
+  align-items: center;
+  gap: 13px;
+  font-size: 13px;
+}
+.cz-crumb,
+.cz-main header b {
+  color: #7a847b;
+}
+.cz-connection {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px !important;
+  padding: 6px 10px;
+  background: #ebece1;
+  border-radius: 20px;
+}
+.cz-connection i {
+  height: 7px;
+  width: 7px;
+  border-radius: 100%;
+  background: #6e9a54;
+}
+.cz-connection i.pending {
+  background: #c39248;
+}
+.cz-scroll {
+  flex: 1;
+  overflow: auto;
+  min-height: 0;
+}
+.cz-conversation,
+.cz-inputarea {
+  width: min(840px, 100%);
+  margin: auto;
+  padding: 0 30px;
+}
+.cz-welcome {
+  padding: clamp(34px, 9vh, 105px) 0 30px;
+}
+.cz-welcome h1,
+.cz-thread-heading h1,
+.cz-dialog h2,
+.cz-gate h1 {
+  font:
+    normal clamp(40px, 5vw, 72px)/1.04 Georgia,
+    serif;
+  letter-spacing: -0.055em;
+}
+.cz-welcome h1 em {
+  color: #5c7944;
+  font-weight: 400;
+}
+.cz-welcome > p:not(.cz-eyebrow),
+.cz-dialog p {
+  max-width: 530px;
+  font-size: 15px;
+  line-height: 1.7;
+  color: #56665c;
+  margin: 17px 0;
+}
+.cz-filmstrip {
+  display: flex;
+  gap: 3px;
+  width: 128px;
+  transform: rotate(-5deg);
+  padding: 5px 0;
+  margin-bottom: 34px;
+  border-top: 2px dashed #899e74;
+  border-bottom: 2px dashed #899e74;
+}
+.cz-filmstrip b {
+  height: 28px;
+  flex: 1;
+  background: #a4bc83;
+}
+.cz-filmstrip b:nth-child(2) {
+  background: #618470;
+}
+.cz-filmstrip b:nth-child(3) {
+  background: #325e55;
+}
+.cz-filmstrip b:nth-child(4) {
+  background: #d8aa79;
+}
+.cz-formats {
+  display: flex;
+  gap: 22px;
+  margin: 26px 0 0;
+}
+.cz-formats > span {
+  display: grid;
+  grid-template-columns: 22px 1fr;
+  gap: 6px 8px;
+  border-left: 2px solid #bac7a5;
+  padding: 3px 16px;
+}
+.cz-formats strong {
+  font-size: 13px;
+}
+.cz-formats small {
+  grid-column: 2;
+  font-size: 12px;
+  color: #677368;
+}
+.cz-inputarea {
+  padding-bottom: 24px;
+  padding-top: 14px;
+}
+.cz-composer {
+  background: #fffef8;
+  border: 1px solid #bfcab8;
+  border-radius: 15px;
+  padding: 14px;
+  box-shadow: 0 5px 20px #263c2910;
+}
+.cz-composer textarea,
+.cz-dialog textarea {
+  background: transparent;
+  color: #25342c;
+  width: 100%;
+  border: 0;
+  padding: 6px;
+  font:
+    15px/1.55 Studio,
+    sans-serif;
+  resize: vertical;
+  min-height: 76px;
+  max-height: 35vh;
+  outline-offset: 0;
+}
+.cz-tools,
+.cz-quick,
+.cz-primary,
+.cz-light {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cz-tools button,
+.cz-select,
+.cz-quick button,
+.cz-light {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  font-size: 12px;
+  border-radius: 7px;
+  background: #f1f3e9;
+  color: #455648;
+}
+.cz-select select {
+  background: transparent;
+  border: 0;
+  font: inherit;
+  appearance: none;
+  max-width: 160px;
+}
+.cz-tools .cz-send,
+.cz-primary {
+  margin-left: auto;
+  background: #28493e;
+  color: #fff;
+  border-radius: 8px;
+  padding: 10px 13px;
+}
+.cz-primary {
+  margin: 16px 0 0;
+  font-size: 13px;
+}
+.cz-quick {
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.cz-quick button {
+  border: 1px solid var(--line);
+  background: transparent;
+}
+.cz-thread-heading {
+  padding: 28px 0 13px;
+}
+.cz-thread-heading h1 {
+  font-size: 32px;
+  overflow-wrap: anywhere;
+}
+.cz-message {
+  margin: 17px 0;
+  max-width: 95%;
+}
+.cz-speaker {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.cz-speaker .cz-mark,
+.cz-initial {
+  width: 23px;
+  height: 23px;
+  border-radius: 7px;
+}
+.cz-speaker .cz-mark i {
+  transform: scale(0.65);
+}
+.cz-initial {
+  display: grid;
+  place-items: center;
+  background: #d9e0d4;
+  font-size: 11px;
+}
+.cz-message p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+  padding-left: 32px;
+  margin-top: 8px;
+  font-size: 14px;
+}
+.cz-message.user p {
+  max-height: 190px;
+  overflow: auto;
+}
+.cz-run {
+  background: #fffef8;
+  border: 1px solid var(--line);
+  padding: 16px;
+  border-radius: 12px;
+  margin: 15px 0;
+}
+.cz-runhead,
+.cz-output > div,
+.cz-provider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.cz-runhead > svg {
+  width: 17px;
+}
+.cz-runhead small {
+  margin-left: auto;
+}
+.cz-run p,
+.cz-error {
+  font-size: 13px;
+  line-height: 1.6;
+}
+.cz-results video {
+  width: 100%;
+  max-height: 420px;
+  display: block;
+  background: #132022;
+  border-radius: 6px;
+}
+.cz-output {
+  margin-top: 14px;
+}
+.cz-output > div {
+  font-size: 12px;
+  margin-top: 8px;
+}
+.cz-output a {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  text-decoration: underline;
+}
+.cz-error {
+  background: #f9e3d1;
+  color: #673d25;
+  padding: 9px 12px;
+  margin: 8px 0;
+  border-radius: 5px;
+  display: flex;
+  justify-content: space-between;
+}
+.cz-overlay {
+  position: fixed;
+  inset: 0;
+  background: #12232494;
+  display: grid;
+  place-items: center;
+  z-index: 100;
+  padding: 20px;
+}
+.cz-dialog,
+.cz-gate > div {
+  position: relative;
+  max-width: 510px;
+  width: 100%;
+  max-height: 90vh;
+  overflow: auto;
+  background: #fcfcf4;
+  padding: 32px;
+  border-radius: 16px;
+}
+.cz-close {
+  position: absolute;
+  right: 16px;
+  top: 16px;
+}
+.cz-dialog h2,
+.cz-gate h1 {
+  margin: 14px 0;
+  font-size: 35px;
+}
+.cz-dialog label,
+.cz-gate label {
+  display: block;
+  font-size: 13px;
+  margin: 17px 0;
+}
+.cz-dialog input:not([type="checkbox"]),
+.cz-gate input,
+.cz-dialog textarea {
+  display: block;
+  border: 1px solid #cbd3c3;
+  border-radius: 7px;
+  width: 100%;
+  padding: 10px;
+  background: white;
+  margin-top: 7px;
+}
+.cz-dialog textarea {
+  min-height: 200px;
+}
+.cz-dialog .cz-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  line-height: 1.6;
+}
+.cz-provider {
+  justify-content: space-between;
+  font-size: 14px;
+  text-transform: capitalize;
+  border-top: 1px solid #ddd;
+  padding: 14px 0;
+}
+.cz-provider code {
+  display: block;
+  font-size: 11px;
+  margin-top: 5px;
+}
+.cz-gate {
+  display: grid;
+  place-items: center;
+  height: 100vh;
+  width: 100%;
+  margin: 0;
+  background: #213935;
+  padding: 20px;
+}
+.cz-gate p {
+  line-height: 1.7;
+}
+.cz-mobile {
+  display: none;
+}
+.cz-spin {
+  animation: spin 1.1s linear infinite;
+}
+@media (max-width: 780px) {
+  .cz-sidebar {
+    width: 192px;
+  }
+  .cz-main > header {
+    padding: 0 17px;
+  }
+  .cz-conversation,
+  .cz-inputarea {
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+  .cz-formats {
+    gap: 8px;
+  }
+  .cz-formats > span {
+    padding: 3px 8px;
+  }
+}
+@media (max-width: 640px) {
+  .cz-sidebar {
+    position: fixed;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 250px;
+    z-index: 50;
+    transform: translateX(-105%);
+  }
+  .cz-sidebar.show {
+    transform: none;
+  }
+  .cz-mobile {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .cz-brand .cz-mobile {
+    margin-left: auto;
+  }
+  .cz-crumb,
+  .cz-main header b {
+    display: none;
+  }
+  .cz-main > header {
+    height: 54px;
+  }
+  .cz-welcome {
+    padding-top: 42px;
+  }
+  .cz-welcome h1 {
+    font-size: 49px;
+  }
+  .cz-welcome > p:not(.cz-eyebrow) {
+    font-size: 14px;
+  }
+  .cz-formats {
+    gap: 8px;
+  }
+  .cz-formats > span {
+    display: flex;
+    flex-direction: column;
+  }
+  .cz-formats small {
+    font-size: 10px;
+  }
+  .cz-inputarea {
+    padding-bottom: 12px;
+  }
+  .cz-tools {
+    gap: 4px;
+  }
+  .cz-select select {
+    max-width: 126px;
+  }
+  .cz-connection {
+    font-size: 10px !important;
+  }
+  .cz-thread-heading h1 {
+    font-size: 27px;
+  }
+  .cz-main .cz-result {
+    width: 100%;
+  }
+  .cz-dialog {
+    padding: 25px;
+  }
+  .cz-brand small {
+    font-size: 10px;
+  }
+  .cz-filmstrip {
+    margin-bottom: 25px;
+  }
+}

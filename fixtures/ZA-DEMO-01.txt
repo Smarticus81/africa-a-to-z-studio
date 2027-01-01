@@ -1,0 +1,22 @@
+# Reconstructed draft fixture, not the missing companion starter.
+# Greetings, performances, facts and imagery require community review.
+@episode ZA-DEMO-01 | Two ways to say hello | 90
+@cast amahle | Amahle
+@cast sibusiso | Sibusiso
+@shot S01 | map | south-africa-locator | 10 | 1 | Locate South Africa on an approved map. Map artwork needed.
+L01 | amahle | en-ZA | Can you find South Africa? Our story begins here.
+@shot S02 | presenter | amahle-desk | 12 | 1 | Amahle opens her yellow sketchbook and shows a blank welcome card.
+L02 | amahle | xh-ZA,en-ZA | Molo! Hello! I’m Amahle.
+@shot S03 | presenter | sibusiso-ball | 12 | 1 | Sibusiso waves, lowers his ball and looks toward the card.
+L03 | sibusiso | zu-ZA,en-ZA | Sawubona! I’m Sibusiso. Can I help with your card?
+@shot S04 | insert | welcome-card | 10 | 1 | Close in on the large lettering and pencil running out of space.
+L04 | amahle | en-ZA | My greeting is so big. Where will yours fit?
+@shot S05 | two-shot | desk-two-shot | 11 | 1 | Exchange ideas. Show the card from the same side.
+L05 | sibusiso | en-ZA | What if we fold the card in half?
+L06 | amahle | en-ZA | Then there will be another side to draw on!
+@shot S06 | quiz | greeting-question | 12 | 5 | Ask the question, then protect a five-second thinking pause. Do not reveal the answer.
+L07 | amahle | en-ZA | Which greeting did Sibusiso use? Molo, or Sawubona?
+@shot S07 | reveal | card-reveal | 12 | 1 | Reveal the answer only here. Outline the greeting and open the blank inside page.
+L08 | sibusiso | zu-ZA,en-ZA | Sawubona! Now there is space for both our greetings.
+@shot S08 | stamp | completed-card | 11 | 2 | Finish the drawing, then let the stamp settle for two seconds.
+L09 | amahle | en-ZA | Two greetings, one welcome. Who will you say hello to?
