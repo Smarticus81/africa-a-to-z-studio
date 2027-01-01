@@ -25,6 +25,7 @@ from .providers import (
     ANIMATION_STYLE,
     DELIVERY_FPS,
     LIMITED_ACCOUNT_CHECK,
+    SYNC_PORTRAIT,
     ProductionError,
     VoicePlanError,
     atomic_file,
@@ -34,13 +35,14 @@ from .providers import (
     editor,
     fal_asset,
     fal_narrate,
+    fal_result,
     json_file,
     media_uri,
     narrate,
     plan_cut,
     save_json,
 )
-from .queue import NARRATORS, init, preview_digest, voice_id
+from .queue import NARRATORS, first_recording, init, preview_digest, voice_id
 
 
 def ffmpeg(args):
@@ -84,6 +86,98 @@ def probe(path):
 
 def duration(path):
     return float(probe(path)["format"]["duration"])
+
+
+def verify_sync_timing(clip, seconds):
+    """Check the actual picture track. A padded audio stream can mask missing video."""
+    video = next(
+        (s for s in probe(clip)["streams"] if s["codec_type"] == "video"), None
+    )
+    if (
+        not video
+        or abs(float(video.get("start_time", 0))) > 0.08
+        or abs(float(video.get("duration", 0)) - seconds) > 0.10
+    ):
+        raise ProductionError(
+            "Lip sync stopped because the picture timing differs from the recording. Review the saved shot."
+        )
+
+
+def bind_sync(clip, still, audio):
+    """Never reuse a saved mouth performance with a different voice or face."""
+    path = clip.with_suffix(".inputs.json")
+    keys = {"face": digest(still.read_bytes()), "audio": digest(audio.read_bytes())}
+    if path.exists():
+        if json_file(path) != keys:
+            raise ProductionError(
+                "The face or recording changed after lip sync. Start a fresh take."
+            )
+    else:
+        save_json(path, keys)
+
+
+def portrait_inputs(still, audio):
+    return {
+        "image_url": media_uri(still, "image/jpeg"),
+        "audio_url": media_uri(audio, "audio/wav"),
+    }
+
+
+def test_line(folder, recording, tick):
+    """One saved line only. Never invoke the editor, narration or episode worker."""
+    output = folder / "lip-test.mp4"
+    if output.is_file():
+        return
+    opening = folder / "opening.jpg"
+    if not recording.is_file() or not opening.is_file():
+        raise ProductionError(
+            "This test needs a saved opening frame and Scene 1 recording."
+        )
+    length = duration(recording)
+    if not 1 <= length <= 8.01:
+        raise ProductionError("Use an opening line of up to eight seconds.")
+    tick("Matching the opening line to the saved face with Sync 3")
+    clip = folder / "line.mp4"
+    bind_sync(clip, opening, recording)
+    if not clip.exists():
+        url = fal_result(
+            SYNC_PORTRAIT,
+            portrait_inputs(opening, recording),
+            folder / "line.receipt.json",
+            "video",
+            lambda: tick(None),
+        )
+        tick(None)
+        download_media(url, clip)
+    verify_sync_timing(clip, length)
+    tick("Checking the timing of the first line")
+    tmp = folder / "lip-test.part.mp4"
+    ffmpeg(
+        [
+            "-i",
+            clip,
+            "-i",
+            recording,
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            "-t",
+            f"{length:.7f}",
+            tmp,
+        ]
+    )
+    verify_sync_timing(tmp, length)
+    ffmpeg(["-i", tmp, "-f", "null", "-"])
+    tmp.replace(output)
 
 
 def subtitle_time(sec):
@@ -200,7 +294,13 @@ def shots_with_audio(folder, brief, short, voice, progress, prepare=None):
             preview = None if short else json_file(folder.parent / "preview-plan.json")
             if attempt:
                 preview = json_file(folder / "edit-0" / "script.json")
-            plan = plan_cut(brief, short, feedback, preview).model_dump()
+            opening = folder.parent / "opening.jpg"
+            options = (
+                {"images": [media_uri(opening, "image/jpeg")]}
+                if short and not attempt and opening.exists()
+                else {}
+            )
+            plan = plan_cut(brief, short, feedback, preview, **options).model_dump()
             plan["scenes"][0]["framing"] = "presenter"
             if preview:
                 plan["presenter"] = preview["presenter"]
@@ -371,7 +471,7 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
         save_json(folder / "preview-plan.json", plan)
         save_references(folder, plan, source)
     w, h = (1080, 1920) if short else (1920, 1080)
-    avatar_model = os.getenv("STUDIO_SYNC_MODEL", "fal-ai/kling-video/ai-avatar/v2/pro")
+    avatar_model = os.getenv("STUDIO_SYNC_MODEL", SYNC_PORTRAIT)
     motion_model = os.getenv("STUDIO_MOTION_MODEL", "fal-ai/veo3.1/image-to-video")
     encoding = Semaphore(1)
     progress_lock = Lock()
@@ -383,17 +483,19 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
         path = work / f"shot-{n:02}"
         still = path / "art.jpg"
         presenter = scene["framing"] == "presenter"
-        audio = path / "paced.mp3"
+        audio = path / "paced.wav"
         if not audio.exists():
-            temp = path / "pace.part.mp3"
+            temp = path / "pace.part.wav"
             ffmpeg(
                 [
                     "-i",
                     path / "speech.mp3",
                     "-af",
                     f"atempo={speed:.8f},aresample=48000",
-                    "-b:a",
-                    "192k",
+                    "-ac",
+                    "1",
+                    "-c:a",
+                    "pcm_s16le",
                     temp,
                 ]
             )
@@ -405,19 +507,18 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
             silent_tick()
             if presenter:
                 video = path / "performance.mp4"
+                bind_sync(video, still, audio)
+                payload = portrait_inputs(still, audio)
+                if avatar_model != SYNC_PORTRAIT:
+                    payload["prompt"] = (
+                        "One continuous 3D performance, preserve the face, textured curls, fabric and lighting. "
+                        "Match the supplied voice. Seal lips for M, B and P, shape vowels and relax during pauses. "
+                        "Let the eyes lead the head and settle after one gesture. Keep the face forward and lips clear. "
+                        + scene.get("motion", "")[:500]
+                    )
                 fal_asset(
                     avatar_model,
-                    {
-                        "image_url": media_uri(still, "image/jpeg"),
-                        "audio_url": media_uri(audio, "audio/mpeg"),
-                        "prompt": (
-                            "One continuous painted shot, no cuts, panels or new figures. Preserve brushwork, face and lighting. "
-                            "Shape lips, cheeks and jaw precisely to the supplied voice. Hold a thoughtful eyeline, blink at a "
-                            "change of thought, let the eyes lead the head and settle after a single purposeful gesture. "
-                            "Keep lips unobstructed. Avoid mechanical nodding, idle swaying or constant waving. "
-                            + scene.get("motion", "")[:500]
-                        ),
-                    },
+                    payload,
                     video,
                     "video",
                     silent_tick,
@@ -425,10 +526,7 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
                         url, video, still, length, silent_tick
                     ),
                 )
-                if abs(duration(video) - length) > 0.25:
-                    raise ProductionError(
-                        "The presenter clip drifted from the voice track. Check the performance before retrying."
-                    )
+                verify_sync_timing(video, length)
                 picture = ["-i", video]
             else:
                 # Generate enough camera coverage for the full line, without repeating or freezing a shot.
@@ -458,7 +556,7 @@ def assemble(folder, brief, voice, short, tick, source="midjourney"):
                             + f". Land the key action within {min(7, max(1, length - k * 8 - 0.5)):.1f} seconds. "
                             "Preserve all face shapes, clothing, props, spatial relationships and colors from the supplied frame. "
                             "Continuous purposeful movement from the first frame, expressive timing, "
-                            "anticipation, weight and follow-through. Preserve the painted surfaces and lighting. "
+                            "anticipation, weight and follow-through. Preserve the tactile 3D materials and lighting. "
                             "One uninterrupted shot, no cuts or speaking faces.",
                             "negative_prompt": "panels, split screen, collage, cuts, morphing, live action, static frames, motionless illustration, slideshow, repeated loops, face distortion, flicker, text",
                             "generate_audio": False,
@@ -705,6 +803,23 @@ def run_jobs(store):
                 comparison = db.execute(
                     "SELECT 1 FROM scene_comparisons WHERE job=?", (row["id"],)
                 ).fetchone()
+                frame = db.execute(
+                    "SELECT jpeg FROM job_openings JOIN portraits USING(digest) WHERE job=?",
+                    (row["id"],),
+                ).fetchone()
+                line = db.execute(
+                    "SELECT recording FROM line_tests WHERE job=?", (row["id"],)
+                ).fetchone()
+            if frame:
+                atomic_file(folder / "opening.jpg", frame[0])
+            if line:
+                test_line(folder, first_recording(folder.parent, line[0]), tick)
+                with store.connect() as db:
+                    db.execute(
+                        "UPDATE productions SET state='ready',step='First line · Sync 3',error=NULL WHERE id=? AND state='working'",
+                        (row["id"],),
+                    )
+                continue
             if comparison:
                 from .comparison import compare
 

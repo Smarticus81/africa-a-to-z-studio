@@ -110,6 +110,32 @@ class VisualTests(unittest.TestCase):
         self.assertIn("Blank", art.inspect_file(bad, "9:16")[0])
         self.assertIn("16:9", art.inspect_file(bad, "16:9")[0])
 
+    def test_saved_frame_is_checked_and_never_silently_redrawn(self):
+        pinned = sample()
+        (self.root / "opening.jpg").write_bytes(pinned)
+        plan = self.plan.model_dump()
+        plan["scenes"] = plan["scenes"][:1]
+        with (
+            patch.object(art, "editor", return_value=passed()),
+            patch.object(art, "draw") as draw,
+        ):
+            art.prepare_art(self.work, plan, True, "fal", idle, idle)
+            draw.assert_not_called()
+            self.assertEqual((self.root / "presenter.jpg").read_bytes(), pinned)
+        work = self.root / "short" / "edit-1"
+        work.mkdir()
+        with (
+            patch.object(
+                art,
+                "editor",
+                return_value=passed(clear_speaking_face_if_required=False),
+            ),
+            patch.object(art, "draw") as draw,
+        ):
+            with self.assertRaisesRegex(ProductionError, "saved opening frame"):
+                art.prepare_art(work, plan, True, "fal", idle, idle)
+            draw.assert_not_called()
+
     def test_stacked_opening_stops_every_paid_downstream_stage_and_resume(self):
         def bad(prompt, ratio, path, ref, tick):
             self.assertNotIn("Raises one hand", prompt)
@@ -437,7 +463,7 @@ class VisualTests(unittest.TestCase):
                 "-i",
                 "color=c=navy:s=144x256:r=60",
                 "-t",
-                "6.1",
+                "6.067",
                 "-c:v",
                 "libx264",
                 "-threads",
@@ -474,7 +500,7 @@ class VisualTests(unittest.TestCase):
                 self.assertFalse(payload["generate_audio"])
             else:
                 self.assertTrue(
-                    payload["audio_url"].startswith("data:audio/mpeg;base64,")
+                    payload["audio_url"].startswith("data:audio/wav;base64,")
                 )
             save_json(path.with_suffix(".receipt.json"), {"id": path.parent.name})
             before_interpolation("fixture")
@@ -506,7 +532,7 @@ class VisualTests(unittest.TestCase):
         self.assertCountEqual(
             calls,
             ["fal-ai/veo3.1/image-to-video"] * 2
-            + ["fal-ai/kling-video/ai-avatar/v2/pro"],
+            + ["fal-ai/sync-lipsync/v3/image-to-video"],
         )
         self.assertEqual(motion.call_count, 3)
         self.assertTrue((self.root / "short.mp4").exists())

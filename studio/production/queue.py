@@ -59,6 +59,14 @@ def init(store):
             CHECK (source IN ('midjourney','fal')));
         CREATE TABLE IF NOT EXISTS scene_comparisons (
             job TEXT PRIMARY KEY REFERENCES productions(id));
+        CREATE TABLE IF NOT EXISTS portraits (
+            digest TEXT PRIMARY KEY, jpeg BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS film_openings (
+            film TEXT PRIMARY KEY REFERENCES films(id), digest TEXT NOT NULL REFERENCES portraits(digest));
+        CREATE TABLE IF NOT EXISTS job_openings (
+            job TEXT PRIMARY KEY REFERENCES productions(id), digest TEXT NOT NULL REFERENCES portraits(digest));
+        CREATE TABLE IF NOT EXISTS line_tests (
+            job TEXT PRIMARY KEY REFERENCES productions(id), recording TEXT NOT NULL REFERENCES scene_comparisons(job));
         """)
         # Old jobs used an unreviewed voice and automatically rendered both
         # cuts. Retain their downloads but never pick up that work on restart.
@@ -80,6 +88,32 @@ def conversation(db, film):
     if row is None:
         raise KeyError("Film not found.")
     return dict(row)
+
+
+def set_opening(db, film, version, jpeg):
+    row = conversation(db, film)
+    if version != row["version"]:
+        raise ProductionError(
+            "The film has changed. Refresh before changing the opening frame."
+        )
+    if db.execute(
+        "SELECT 1 FROM productions WHERE film=? AND state IN ('queued','working')",
+        (film,),
+    ).fetchone():
+        raise ProductionError("Wait for the active render to finish or pause it first.")
+    db.execute("DELETE FROM film_openings WHERE film=?", (film,))
+    if jpeg:
+        key = hashlib.sha256(jpeg).hexdigest()
+        db.execute("INSERT OR IGNORE INTO portraits VALUES (?,?)", (key, jpeg))
+        db.execute("INSERT INTO film_openings VALUES (?,?)", (film, key))
+    db.execute(
+        "DELETE FROM portraits WHERE digest NOT IN (SELECT digest FROM film_openings UNION SELECT digest FROM job_openings)"
+    )
+    db.execute("UPDATE films SET version=version+1 WHERE id=?", (film,))
+
+
+def first_recording(root, job):
+    return root / job / "test" / "edit-0" / "shot-01" / "voice.wav"
 
 
 def preview_scenes(folder):
@@ -112,18 +146,31 @@ def state(store, film):
     with store.connect() as db:
         row = conversation(db, film)
         row["messages"] = json.loads(row["messages"])
+        opening = db.execute(
+            "SELECT digest FROM film_openings WHERE film=?", (film,)
+        ).fetchone()
+        row["opening"] = opening[0] if opening else None
         runs = db.execute(
             "SELECT p.id,p.state,p.step,p.error,p.voice,r.preview_sha256,r.approved_at,"
-            "a.source AS art_source, c.job IS NOT NULL AS comparison, (p.brief=f.brief AND p.voice=f.voice) AS current "
+            "a.source AS art_source, c.job IS NOT NULL AS comparison, "
+            "(p.brief=f.brief AND p.voice=f.voice AND o.digest IS ?) AS current, "
+            "t.job IS NOT NULL AS line_test, (p.brief=f.brief) AS same_script "
             "FROM productions p JOIN films f ON f.id=p.film LEFT JOIN production_reviews r ON r.job=p.id "
             "LEFT JOIN art_jobs a ON a.job=p.id "
             "LEFT JOIN scene_comparisons c ON c.job=p.id "
+            "LEFT JOIN job_openings o ON o.job=p.id LEFT JOIN line_tests t ON t.job=p.id "
             "WHERE p.film=? ORDER BY p.created DESC",
-            (film,),
+            (row["opening"], film),
         )
         row["runs"] = [dict(r) for r in runs]
         for run in row["runs"]:
             path = store.directory / "productions" / run["id"]
+            run["recorded"] = bool(
+                run["comparison"]
+                and run["same_script"]
+                and run["state"] == "ready"
+                and first_recording(path.parent, run["id"]).is_file()
+            )
             run["scenes"] = [
                 {
                     "index": n,
@@ -146,6 +193,10 @@ def state(store, film):
                     for f in ("omni.mp4", "veo.mp4", "comparison.mp4")
                     if (path / f).is_file()
                 ]
+            if run["line_test"]:
+                run["outputs"] = (
+                    ["lip-test.mp4"] if (path / "lip-test.mp4").is_file() else []
+                )
     return row
 
 
@@ -165,7 +216,15 @@ def log_turn(db, row, user, reply, brief, voice):
 
 
 def begin(
-    db, row, brief, voice, *, regenerate=False, source="midjourney", comparison=False
+    db,
+    row,
+    brief,
+    voice,
+    *,
+    regenerate=False,
+    source="midjourney",
+    comparison=False,
+    recording=None,
 ):
     if not brief.strip():
         raise ProductionError("Paste the script first so I have a story to produce.")
@@ -178,14 +237,27 @@ def begin(
     if (
         not regenerate
         and not comparison
+        and not recording
         and db.execute(
-            "SELECT 1 FROM productions WHERE film=? AND state='awaiting_approval' AND brief=? AND voice=?",
+            "SELECT 1 FROM productions p LEFT JOIN job_openings o ON o.job=p.id "
+            "WHERE film=? AND state='awaiting_approval' AND brief=? AND voice=? "
+            "AND o.digest IS (SELECT digest FROM film_openings WHERE film=p.film)",
             (row["id"], brief, voice),
         ).fetchone()
     ):
         return "Review the preview below. Click Approve preview & make episode to start the full video, or Generate new preview for another take."
     provider_id = resolve_voice(db, voice)
-    if not comparison:
+    if recording:
+        if not db.execute(
+            "SELECT 1 FROM productions p JOIN scene_comparisons c ON c.job=p.id "
+            "JOIN production_reviews r ON r.job=p.id JOIN film_openings o ON o.film=p.film "
+            "WHERE p.id=? AND p.film=? AND p.state='ready' AND p.brief=? AND p.voice=? AND r.provider_id=?",
+            (recording, row["id"], brief, voice, provider_id),
+        ).fetchone():
+            raise ProductionError(
+                "Save an opening frame and choose the narrator of the completed comparison first."
+            )
+    elif not comparison:
         db.execute(
             "UPDATE productions SET state='superseded',step='Earlier preview' "
             "WHERE film=? AND state IN ('awaiting_approval','paused') "
@@ -201,7 +273,9 @@ def begin(
             brief,
             voice,
             "queued",
-            "Preparing the Scene 1 comparison"
+            "Preparing a first-line lip sync test"
+            if recording
+            else "Preparing the Scene 1 comparison"
             if comparison
             else "Preparing the vertical preview",
             time.time(),
@@ -211,12 +285,22 @@ def begin(
         "INSERT INTO production_reviews(job,provider_id) VALUES (?,?)",
         (job, provider_id),
     )
+    pinned = db.execute(
+        "INSERT INTO job_openings SELECT ?,digest FROM film_openings WHERE film=?",
+        (job, row["id"]),
+    ).rowcount
+    if recording:
+        db.execute("INSERT INTO line_tests VALUES (?,?)", (job, recording))
+        return (
+            "I’ll animate the saved face with the existing first line and stop there."
+        )
     db.execute("INSERT INTO art_jobs VALUES (?,?)", (job, source))
     if comparison:
         db.execute("INSERT INTO scene_comparisons VALUES (?)", (job,))
         return "I’ll compare Scene 1 in Gemini Omni Flash 1.2 and Veo 3.1 with matching images and voice. This test stops after Scene 1 and cannot approve the episode."
     service = "Midjourney" if source == "midjourney" else "Nano Banana Pro"
-    return f"I’ll check Scene 1 from {service} first. You can open each scene as it passes. Once the artwork passes, I’ll animate action with Veo and sync the speaking shots to your narrator. I’ll wait for your approval before making the episode."
+    opening = "your saved opening frame" if pinned else f"Scene 1 from {service}"
+    return f"I’ll check {opening} first. You can open each scene as it passes. Once the artwork passes, I’ll animate action with Veo and sync the speaking shots to your narrator. I’ll wait for your approval before making the episode."
 
 
 def resolve_voice(db, choice):
@@ -268,6 +352,13 @@ def approve(store, job, digest):
                 "This preview predates the artwork checks. Generate a new preview before approving."
             )
         film = conversation(db, row["film"])
+        if not db.execute(
+            "SELECT (SELECT digest FROM film_openings WHERE film=?) IS (SELECT digest FROM job_openings WHERE job=?)",
+            (row["film"], job),
+        ).fetchone()[0]:
+            raise ProductionError(
+                "The opening frame changed. Generate a new preview before approving."
+            )
         if film["brief"] != row["brief"] or film["voice"] != row["voice"]:
             raise ProductionError(
                 "The script or narrator has changed. Generate a new preview first."

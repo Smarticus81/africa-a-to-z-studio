@@ -1,14 +1,18 @@
 # Africa A to Z Studio
 
-1. Paste a script in chat, choose an African narrator, and select **Generate preview**. The studio checks the first painting, then the remaining artwork. Open any passing image under **Preview scenes**. Each card changes to **Play scene** when its animation is ready. The studio finishes the 15–30 second vertical preview and stops.
+1. Paste a script in chat, choose an African narrator, and select **Generate preview**. The studio checks the first frame, then the remaining artwork. Open any passing image under **Preview scenes**. Each card changes to **Play scene** when its animation is ready. The studio finishes the 15–30 second vertical preview and stops.
 2. Watch the preview with sound. Check the accent, movement and lip sync. For another take, revise the script in chat or change the narrator and select **Generate new preview**.
 3. Choose **Approve preview & make episode** to start the 6–8 minute landscape episode. Only this button approves a preview. Both cuts are downloadable MP4s with captions. The studio does not publish to social accounts.
 
-Approval is saved against the exact preview, script and voice. It survives restarts. A changed script or narrator needs a fresh preview. Starting a new preview retires the previous pending version. Incomplete jobs from the earlier automatic workflow are archived with their existing files.
+Approval is saved against the exact preview, script, opening frame and voice. It survives restarts. A changed script, opening frame or narrator needs a fresh preview. Starting a new preview retires the previous pending version. Incomplete jobs from the earlier automatic workflow are archived with their existing files.
 
 ## Production
 
-**Compare Scene 1** creates a separate 20-second test of the first numbered, single-speaker scene. The studio uses your script as a creative guide, allows natural phrasing and gestures, makes three Nano Banana Pro paintings and reviews each before any animation. Both Gemini Omni Flash 1.2 and Veo 3.1 receive the same three starting images, directions and timing through fal. This uses credits for six eight-second source clips, plus artwork, review and narration. The studio trims both edits to the same 20 seconds and replaces model sound with your selected African narrator. The actors receive spoken cues. The comparison preserves their original facial animation so lip timing can vary. It skips Topaz interpolation and the presenter replacement pass. Download the two individual 1080p edits or play them side by side. This test has no episode approval action.
+**Opening frame** lets you save a 9:16 portrait for a specific film. Use a JPEG, PNG or WebP up to 12 MB with a short side of at least 512 pixels. Choose a clear, near-frontal face with the mouth unobstructed. The studio checks for blank frames and panels locally. It saves the portrait on the private volume. Each production keeps its own copy. On a new preview or comparison, the editor uses the portrait for planning. A rejected portrait pauses the job for your review. It is never silently redrawn.
+
+**Test first line** appears in **Opening frame** if this script and narrator have a completed comparison with saved audio. This sends the portrait and an existing recording of up to eight seconds to [Sync 3](https://fal.ai/models/fal-ai/sync-lipsync/v3/image-to-video) through fal. It uses one paid animation request and skips new narration, interpolation and the other shots. You can download the result. This test cannot start an episode.
+
+**Compare Scene 1** makes a separate 20-second test of the first numbered, single-speaker scene. It treats the script as a guide. Gemini Omni Flash 1.2 and Veo 3.1 get the same three checked starting images, direction and timing. Nano Banana Pro creates any frames still needed. Each line is paced once, then [Sync 3](https://fal.ai/models/fal-ai/sync-lipsync/v3) animates both takes against that exact WAV before export. A sync failure stops the edit. The test uses credits for artwork, review, narration, six eight-second source clips and six lip-sync passes. Download individual 1080p edits or compare them side by side. A comparison cannot start an episode. Older exports retain their original mouth animation.
 
 The built-in narrators are Sekou, Thandi and Danny from [ElevenLabs’ African accent collection](https://elevenlabs.io/text-to-speech/african-accent). These community voices require a paid plan with Voice Library API access. If a voice is unavailable, add the selected narrator to My Voices or choose another supported voice. The studio never substitutes a generic voice.
 
@@ -18,13 +22,13 @@ For **Add a voice clone**, upload clean speech, confirm the speaker’s permissi
 
 ### How the artwork stays consistent
 
-The editor writes separate instructions for a single still and the movement that follows. It assigns stable IDs to the cast and locations, records clothing and physical features, and defines the palette, lighting and layout. The first shot establishes the lead. Midjourney supplies the opening painting and new settings without a returning character. Nano Banana Pro uses the checked first appearances of returning people and places as reference images for subsequent compositions. The episode reuses the preview’s saved designs and reference images.
+The editor writes separate instructions for a single still and the movement that follows. It assigns stable IDs to the cast and locations, records clothing and physical features, and defines the palette, lighting and layout. The first shot establishes the lead in a sculpted 3D style with tactile textures and directional lighting. Unless you supply a portrait, Midjourney supplies the opening frame and new settings without a returning character. Nano Banana Pro uses the checked first appearances of returning people and places as reference images for subsequent compositions. The episode reuses the preview’s saved designs and reference images.
 
 The first image has to pass before any other preview artwork starts. Local checks inspect resolution, aspect ratio, blank images and full-width or full-height seams. An OpenAI vision review checks composition, hands, faces, visibility of the mouth, room for captions, style and continuity. The studio gives a rejected still one corrective attempt and pauses on a second failure. A resume reuses the saved decisions. A new take uses new credits. No preview narration or animation starts until every still passes. Earlier previews remain viewable and need a new checked take before episode approval.
 
 ### What gets animated
 
-ElevenLabs provides timed narration. The worker measures the speech, revises length if needed and adjusts pace within a bounded range. The same recording drives Kling Avatar v2 Pro lip sync and the final audio. Veo 3.1 animates action shots at 1080p using the checked image, with model audio off. Longer actions continue from the preceding final pose. The worker checks two frames of each source clip against its starting image for character changes and visual defects before requesting Topaz Aion interpolation. Automated checks sample the result and can miss problems. Review the complete preview with sound.
+ElevenLabs provides timed narration. The worker measures the speech, revises length if needed and adjusts pace within a bounded range. The worker uses the same 48 kHz PCM recording for Sync 3 portrait animation and the final audio. It checks the video track’s start time and duration against the recording. Timing checks alone cannot establish whether each mouth shape is correct. Veo 3.1 animates action shots at 1080p using the checked image, with model audio off. Longer actions continue from the preceding final pose. The worker checks two frames of each source clip against its starting image for character changes and visual defects before requesting Topaz Aion interpolation. Automated checks sample the result and can miss problems. Review the complete preview with sound.
 
 Up to four independent scenes run concurrently. A shot that needs an earlier character or setting waits for its approved reference. Each scene has separate request receipts and is assembled in script order. FFmpeg encodes captions and picture together for vertical scenes, then joins the video without another picture encode. It checks dimensions, frame rate, runtime and audio alignment, and decodes each 60 fps H.264/AAC export. The vertical master is 1080×1920 and the landscape master is 1920×1080. The studio adds no music.
 
@@ -39,7 +43,7 @@ Deploy the repository as a Dockerfile service with **one replica** and a persist
 | STUDIO_PASSWORD | A long, unique password for the shared producer workspace |
 | OPENAI_API_KEY | An OpenAI project key with access to the configured editorial model |
 | ELEVENLABS_API_KEY | An ElevenLabs key with Text to Speech access. Enable Voices read and write for cloning |
-| FAL_KEY | A fal.ai key with credits for Nano Banana Pro, Veo 3.1, Kling and Topaz |
+| FAL_KEY | A fal.ai key with credits for Nano Banana Pro, Veo 3.1, Gemini Omni Flash, Sync 3 and Topaz |
 | MIDJOURNEY_MCP_URL | HTTPS Streamable HTTP endpoint of a trusted Midjourney MCP service |
 | MIDJOURNEY_MCP_TOKEN | Bearer token, only if required by the MCP service |
 
@@ -53,7 +57,7 @@ The MCP client discovers `midjourney_imagine`, `imagine` or `generate_image`. Se
 
 ### Optional settings
 
-`STUDIO_SCENE_CONCURRENCY` defaults to 4. Lower it to 1–3 if your account has tighter request limits. `STUDIO_EDITOR_MODEL` defaults to `gpt-6.3-astra`. `STUDIO_VISION_MODEL` defaults to the editor model and must support high-detail image input with JSON responses. `STUDIO_SPEECH_MODEL` defaults to `eleven_v4`. `STUDIO_IMAGE_MODEL`, `STUDIO_SCENE_MODEL`, `STUDIO_SYNC_MODEL` and `STUDIO_MOTION_MODEL` accept schema-compatible fal endpoints for Nano Banana Pro, its edit endpoint, Kling Avatar and Veo image-to-video respectively. Provider calls, including image reviews and corrections, can consume credits.
+`STUDIO_SCENE_CONCURRENCY` defaults to 4. Lower it to 1–3 if your account has tighter request limits. `STUDIO_EDITOR_MODEL` defaults to `gpt-6.3-astra`. `STUDIO_VISION_MODEL` defaults to the editor model and must support high-detail image input with JSON responses. `STUDIO_SPEECH_MODEL` defaults to `eleven_v4`. `STUDIO_IMAGE_MODEL`, `STUDIO_SCENE_MODEL`, `STUDIO_SYNC_MODEL` and `STUDIO_MOTION_MODEL` accept schema-compatible fal endpoints for Nano Banana Pro, its edit endpoint, presenter animation and Veo image-to-video respectively. Presenter animation defaults to `fal-ai/sync-lipsync/v3/image-to-video`. The optional Kling Avatar override also receives a motion prompt. Provider calls, including image reviews and corrections, can consume credits.
 
 The service stores files under `STUDIO_DATA` (default in Docker: `/data/studio`). Private bucket archival uses `STUDIO_S3_ENDPOINT`, `STUDIO_S3_BUCKET`, `STUDIO_S3_REGION`, `STUDIO_S3_ACCESS_KEY_ID` and `STUDIO_S3_SECRET_ACCESS_KEY` as Railway bucket variable references.
 

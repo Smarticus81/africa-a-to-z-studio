@@ -222,10 +222,13 @@ class ConversationTest(unittest.TestCase):
         return f"/api/films/{film['id']}", result.json()["runs"][0]["id"]
 
     def poll_worker(self):
+        # Only stop the worker's idle loop. subprocess also uses time.sleep
+        # while waiting for ffmpeg and ffprobe to finish.
         with (
-            patch.object(render.time, "sleep", side_effect=StopIteration),
+            patch.object(render, "time") as clock,
             self.assertRaises(StopIteration),
         ):
+            clock.sleep.side_effect = StopIteration
             render.work(self.store)
 
     @staticmethod
@@ -398,6 +401,126 @@ class ConversationTest(unittest.TestCase):
             ).status_code,
             422,
         )
+
+    def test_worker_private_opening_and_first_line_isolated_from_approval(self):
+        from test_visual import sample
+
+        film, preview = self.start_preview()
+        with (
+            patch.object(render, "assemble", side_effect=self.cut),
+            patch.object(render, "archive"),
+        ):
+            self.poll_worker()
+        before = self.client.get(film).json()["runs"][0]
+        endpoint = film + "/opening"
+
+        def upload(image):
+            return self.client.post(
+                endpoint + "?version=2",
+                files={"file": ("test.jpg", image, "image/jpeg")},
+            )
+
+        self.assertEqual(upload(sample(split=True)).status_code, 422)
+        self.assertEqual(upload(b"not an image").status_code, 422)
+        saved = upload(sample()).json()
+        self.assertTrue(saved["opening"])
+        self.assertFalse(saved["runs"][0]["current"])
+        self.assertEqual(upload(sample()).status_code, 422)
+        with patch.dict(os.environ, {"STUDIO_PASSWORD": "private"}):
+            self.assertEqual(self.client.get(endpoint).status_code, 401)
+        image = self.client.get(endpoint).content
+        self.assertEqual(
+            self.client.post(
+                "/api/productions/" + preview + "/approve",
+                json={"preview_sha256": before["preview_sha256"]},
+            ).status_code,
+            422,
+        )
+        with patch("studio.production.api.missing_services", return_value=[]):
+            state = self.client.post(
+                film + "/messages",
+                json={"text": "Compare", "intent": "compare", "version": 3},
+            ).json()
+
+        def comparison(folder, *_):
+            self.assertEqual((folder / "opening.jpg").read_bytes(), image)
+            audio = queue.first_recording(folder.parent, folder.name)
+            audio.parent.mkdir(parents=True)
+            render.ffmpeg(
+                [
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=200:sample_rate=48000",
+                    "-t",
+                    "2",
+                    audio,
+                ]
+            )
+
+        with patch("studio.production.comparison.compare", side_effect=comparison):
+            self.poll_worker()
+        control = {
+            "text": "One line",
+            "intent": "test-line",
+            "version": 4,
+            "recording": state["runs"][0]["id"],
+        }
+        with patch.dict(os.environ, {"FAL_KEY": "fixture"}):
+            self.assertEqual(
+                self.client.post(
+                    film + "/messages", json={**control, "voice": "warm"}
+                ).status_code,
+                422,
+            )
+            job = self.client.post(film + "/messages", json=control).json()["runs"][0]
+            self.assertTrue(job["line_test"])
+            self.assertEqual(
+                self.client.post(film + "/messages", json=control).status_code, 409
+            )
+
+        def movie(url, path):
+            render.ffmpeg(
+                [
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=s=180x320:r=24",
+                    "-threads",
+                    "1",
+                    "-t",
+                    "2",
+                    path,
+                ]
+            )
+
+        with (
+            patch.object(
+                render, "fal_result", return_value="https://example.org/video"
+            ) as submit,
+            patch.object(render, "download_media", side_effect=movie),
+            patch.object(render, "assemble") as full,
+            patch.object(render, "record_scene") as tts,
+        ):
+            self.poll_worker()
+            full.assert_not_called()
+            tts.assert_not_called()
+            run = self.client.get(film).json()["runs"][0]
+            self.assertEqual(run["state"], "ready", run["error"])
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[0], providers.SYNC_PORTRAIT)
+            self.assertEqual(set(submit.call_args.args[1]), {"image_url", "audio_url"})
+        self.assertEqual(run["outputs"], ["lip-test.mp4"])
+        uri = "/api/productions/" + job["id"]
+        self.assertEqual(self.client.get(uri + "/files/lip-test.mp4").status_code, 200)
+        self.assertEqual(
+            self.client.post(
+                uri + "/approve", json={"preview_sha256": before["preview_sha256"]}
+            ).status_code,
+            422,
+        )
+        self.assertEqual(self.client.delete(endpoint + "?version=5").status_code, 200)
+        self.assertEqual(self.client.get(endpoint).status_code, 404)
 
     def test_worker_rejects_changed_preview_narrator_or_script(self):
         film, job_id = self.start_preview()
@@ -612,7 +735,7 @@ class ConversationTest(unittest.TestCase):
                 path.write_bytes(b"provider-fixture")
                 return
             self.assertIn("audio_url", payload)
-            length = render.duration(path.parent / "paced.mp3")
+            length = render.duration(path.parent / "paced.wav")
             render.ffmpeg(
                 [
                     "-f",

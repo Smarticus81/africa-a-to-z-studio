@@ -189,6 +189,34 @@ def main():
                     "button", name="Approve preview & make episode"
                 )
                 expect(approve).to_be_visible()
+                # Replacing the opening requires a matching preview. Clearing
+                # the replacement restores the original approval conditions.
+                portrait = Path(work) / "frame.jpg"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "gradients=s=540x960:c0=black:c1=white:x0=0:y0=0:x1=539:y1=959",
+                        "-frames:v",
+                        "1",
+                        str(portrait),
+                    ],
+                    check=True,
+                )
+                page.get_by_role("button", name="Opening frame").click()
+                modal = page.get_by_role("dialog", name="Opening frame")
+                modal.locator('input[type="file"]').set_input_files(portrait)
+                modal.get_by_role("button", name="Save opening frame").click()
+                expect(modal.get_by_alt_text("Saved opening frame")).to_be_visible()
+                expect(approve).to_have_count(0)
+                modal.get_by_role("button", name="Remove saved frame").click()
+                expect(modal.get_by_alt_text("Saved opening frame")).to_have_count(0)
+                modal.get_by_role("button", name="Close", exact=True).click()
+                expect(approve).to_be_visible()
                 expect(page.locator("video")).to_have_count(1)
                 page.get_by_role("button", name="Scene 1 Play scene").click()
                 expect(

@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field
 from .art import parallel, prepare_art
 from .providers import (
     ANIMATION_STYLE,
+    DESIGN_GUIDE,
+    SYNC_VIDEO,
     ProductionError,
     atomic_file,
     download_media,
@@ -17,7 +19,7 @@ from .providers import (
     media_uri,
     save_json,
 )
-from .render import duration, ffmpeg, probe, record_scene
+from .render import bind_sync, duration, ffmpeg, probe, record_scene, verify_sync_timing
 
 MODELS = {
     "omni": "google/gemini-omni-flash/v1.2/image-to-video",
@@ -56,23 +58,25 @@ def first_scene(brief):
     )
 
 
-def plan_scene(brief):
+def plan_scene(brief, images=()):
     section = first_scene(brief)
     direction = editor(
-        "Direct the supplied first story scene as three consecutive shots of a painterly animated short. "
+        "Direct the supplied first story scene as three consecutive shots of a sculpted 3D animated short. "
         "Treat the script as a creative guide. Preserve the central idea, names, cultural details and language. "
         "Use conversational phrasing. Shorten or rephrase naturally where necessary. Exclude other scenes, the introduction, stage directions, labels and times. "
         "Divide the line at natural breath boundaries, roughly 10 to 16 words per shot. "
         "All three shots share one continuous setting, screen direction and single visible speaker. "
         "Specify their exact original design including age, face geometry, skin tone, hairstyle, locally grounded clothing, "
         "accessories and a distinguishing detail. Keep the clothing and setting faithful to the script. "
-        "Fix a spatial layout, paint pigments, light direction and recurring shapes. "
+        "Fix a spatial layout, material textures, light direction and recurring shapes. "
         "Visual describes a lone frozen instant. Motion describes the actor's physical performance and a restrained camera move. "
         "Keep the speaker's mouth visible and facing us. Give each angle a purpose. A welcoming gesture, a closer personal "
         "beat and an invitation into the world. Stage actions freely in service of the story. No panels, titles, lettering or music. "
-        + ANIMATION_STYLE,
+        + ANIMATION_STYLE
+        + DESIGN_GUIDE,
         {"context": brief[:700], "scene_one": section},
         Direction,
+        images=images,
     )
     return {
         "presenter": direction.presenter,
@@ -93,14 +97,15 @@ def plan_scene(brief):
 
 def payload(engine, scene, still, seconds):
     prompt = (
-        "Direct one continuous shot of a hand-painted character animation, starting exactly on the supplied image. "
-        "Preserve the original linework, face, skin tone, age, hairstyle, clothes, architecture and lighting throughout. "
+        "Direct one continuous shot of sculpted 3D character animation, starting exactly on the supplied image. "
+        "Preserve the original facial proportions, warm skin, fiber detail, age, hairstyle, clothes, architecture and lighting throughout. "
         "The character speaks with a natural, distinct African accent from the story's region. Animate the exact mouth shapes, "
         "jaw, pauses, breath, eye focus and gestures of this one line over "
         + f"{seconds:.1f} seconds: “{scene['narration']}” "
         + scene["motion"]
         + " Give the action weight, anticipation, a clear accent and a quiet settle. Let fabric and hair follow the motion. "
-        "Keep lips visible and unobstructed. No subtitles, letters, cuts, music, panels, extra figures or change of medium."
+        "Hold the face near frontal and clearly lit. Keep fingers away from the chin and lips, no turns away from camera. "
+        "No subtitles, letters, cuts, music, panels, extra figures or change of medium."
     )
     body = {
         "prompt": prompt,
@@ -185,14 +190,21 @@ def finish(work, engine, frames, folder):
     for i, n in enumerate(frames):
         shot = work / f"shot-{i + 1:02}"
         inputs.extend(
-            ["-threads", "1", "-i", shot / f"{engine}.mp4", "-i", shot / "voice.wav"]
+            [
+                "-threads",
+                "1",
+                "-i",
+                shot / f"{engine}.sync.mp4",
+                "-i",
+                shot / "voice.wav",
+            ]
         )
         closer = (shot / "coverage.json").exists() and json_file(
             shot / "coverage.json"
         ).get("angle") == "closer"
         framing = "crop=iw*0.76:ih*0.76:iw*0.12:ih*0.055," if closer else ""
         filters.append(
-            f"[{2 * i}:v]fps=30,{framing}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=PTS-STARTPTS[v{i}]"
+            f"[{2 * i}:v]setpts=PTS-STARTPTS,fps=30,{framing}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=PTS-STARTPTS[v{i}]"
         )
     filters.append("[v0][1:a][v1][3:a][v2][5:a]concat=n=3:v=1:a=1[out][audio]")
     ffmpeg(
@@ -288,7 +300,9 @@ def compare(folder, brief, voice, tick):
     plan_path = work / "script.json"
     if not plan_path.exists():
         update("Adapting the opening for three matched shots")
-        save_json(plan_path, plan_scene(brief))
+        opening = folder / "opening.jpg"
+        images = [media_uri(opening, "image/jpeg")] if opening.is_file() else []
+        save_json(plan_path, plan_scene(brief, images))
     plan = json_file(plan_path)
     plan["screen_test"] = first_scene(brief)
     prepare_art(work, plan, True, "fal", update, check)
@@ -301,24 +315,42 @@ def compare(folder, brief, voice, tick):
         i, engine = item
         shot = work / f"shot-{i + 1:02}"
         still = shot / "art.jpg"
-        clip = shot / f"{engine}.mp4"
+        clip = shot / f"{engine}.sync.mp4"
+        audio = shot / "voice.wav"
+        if abs(duration(audio) - frames[i] / 30) > 0.01:
+            raise ProductionError(
+                "The recorded line no longer matches its shot timing."
+            )
+        bind_sync(clip, still, audio)
         if not clip.exists():
-            url = fal_result(
+            # Use the original provider URL to avoid transcoding before lip sync.
+            # fal_result resumes from the saved receipt if either request is interrupted.
+            source = fal_result(
                 MODELS[engine],
                 payload(engine, plan["scenes"][i], still, frames[i] / 30),
+                shot / f"{engine}.receipt.json",
+                "video",
+                guard,
+            )
+            guard()
+            update(f"Matching {NAMES[engine]} shot {i + 1} to the recorded voice")
+            url = fal_result(
+                SYNC_VIDEO,
+                {
+                    "video_url": source,
+                    "audio_url": media_uri(audio, "audio/wav"),
+                    "sync_mode": "cut_off",
+                },
                 clip.with_suffix(".receipt.json"),
                 "video",
                 guard,
             )
             guard()
             download_media(url, clip)
-        if duration(clip) < frames[i] / 30 - 0.13:
-            raise ProductionError(
-                f"{NAMES[engine]} returned a short clip. Check its saved request."
-            )
+        verify_sync_timing(clip, frames[i] / 30)
         with lock:
             count += 1
-            update(f"Comparing Omni and Veo · {count} of 6 shots received")
+            update(f"Lip sync · {count} of 6 shots complete")
 
     update("Animating matched shots in Gemini Omni Flash and Veo")
     parallel([(i, engine) for i in range(3) for engine in MODELS], animate, check)

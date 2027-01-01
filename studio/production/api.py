@@ -11,10 +11,11 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 
 from fastapi import File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from . import queue
+from .art import inspect_file
 from .providers import (
     ChatAction,
     ProductionError,
@@ -29,7 +30,8 @@ from .providers import (
 
 class Message(BaseModel):
     text: str = Field(min_length=1, max_length=40000)
-    intent: Literal["chat", "generate", "script", "compare"] = "chat"
+    intent: Literal["chat", "generate", "script", "compare", "test-line"] = "chat"
+    recording: str | None = Field(default=None, pattern="^[0-9a-f]{32}$")
     voice: str = Field(default="default", max_length=80)
     art_source: Literal["midjourney", "fal"] = "midjourney"
     version: int
@@ -166,6 +168,45 @@ def register(app, store):
     def get(film: str):
         return queue.state(store, film)
 
+    @app.get("/api/films/{film}/opening")
+    def opening(film: str):
+        with store.connect() as db:
+            frame = db.execute(
+                "SELECT jpeg FROM film_openings JOIN portraits USING(digest) WHERE film=?",
+                (film,),
+            ).fetchone()
+        if not frame:
+            raise KeyError("No opening frame saved.")
+        return Response(
+            frame[0],
+            media_type="image/jpeg",
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    @app.post("/api/films/{film}/opening")
+    def set_opening(film: str, version: int, file: UploadFile):
+        limit = 12 * 1024 * 1024
+        data = file.file.read(limit + 1)
+        if not data or len(data) > limit:
+            raise ProductionError("Choose a portrait image up to 12 MB.")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "frame"
+            path.write_bytes(data)
+            reason, jpeg = inspect_file(path, "9:16", sanitize=True)
+            if reason:
+                raise ProductionError(reason)
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue.set_opening(db, film, version, jpeg)
+        return queue.state(store, film)
+
+    @app.delete("/api/films/{film}/opening")
+    def clear_opening(film: str, version: int):
+        with store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            queue.set_opening(db, film, version, None)
+        return queue.state(store, film)
+
     @app.post("/api/films/{film}/messages")
     def message(film: str, body: Message):
         with store.connect() as db:
@@ -232,7 +273,22 @@ def register(app, store):
                 reply = "Your script is saved. The story editor needs its Railway key before I can apply conversational revisions."
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if action in ("generate", "compare"):
+            if action == "test-line":
+                if not os.getenv("FAL_KEY"):
+                    raise ProductionError(
+                        "Connect the video renderer in Railway first."
+                    )
+                if (
+                    not body.recording
+                    or not queue.first_recording(
+                        store.directory / "productions", body.recording
+                    ).is_file()
+                ):
+                    raise ProductionError(
+                        "Select a completed Scene 1 comparison with a saved opening line."
+                    )
+                reply = queue.begin(db, row, brief, voice, recording=body.recording)
+            elif action in ("generate", "compare"):
                 missing = missing_services()
                 source = (
                     "fal"
@@ -443,6 +499,7 @@ def register(app, store):
             "omni.mp4",
             "veo.mp4",
             "comparison.mp4",
+            "lip-test.mp4",
         }:
             raise KeyError("Output not found.")
         path = store.directory / "productions" / job / name

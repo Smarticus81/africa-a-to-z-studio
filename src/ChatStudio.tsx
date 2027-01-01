@@ -9,6 +9,7 @@ import {
   Clapperboard,
   FileText,
   Film,
+  Image as ImageIcon,
   Loader2,
   LockKeyhole,
   Menu,
@@ -28,6 +29,7 @@ type Voice = {
 };
 type Run = {
   comparison?: number;
+  recorded?: boolean;
   id: string;
   state: string;
   step: string;
@@ -42,6 +44,7 @@ type Run = {
 };
 type FilmState = {
   id: string;
+  opening: string | null;
   brief: string;
   voice: string;
   version: number;
@@ -87,26 +90,35 @@ function Mark() {
 }
 function Output({ run, name }: { run: Run; name: string }) {
   const root = "/api/productions/" + run.id + "/files/" + name;
+  const test = name === "lip-test";
   return (
     <article className={"cz-output " + name}>
       <video controls preload="metadata" playsInline src={root + ".mp4"}>
-        <track
-          kind="captions"
-          src={root + ".vtt"}
-          label="Narration"
-          srcLang="und"
-        />
+        {!test && (
+          <track
+            kind="captions"
+            src={root + ".vtt"}
+            label="Narration"
+            srcLang="und"
+          />
+        )}
       </video>
       <div>
         <strong>
-          {name === "short" ? "Vertical preview" : "Full episode"}
+          {test
+            ? "Opening line · Lip sync test"
+            : name === "short"
+              ? "Vertical preview"
+              : "Full episode"}
         </strong>
         <a href={root + ".mp4"} download={name + ".mp4"}>
           <ArrowDownToLine size={15} /> MP4
         </a>
-        <a href={root + ".vtt"} download>
-          Captions
-        </a>
+        {!test && (
+          <a href={root + ".vtt"} download>
+            Captions
+          </a>
+        )}
       </div>
     </article>
   );
@@ -269,10 +281,12 @@ export function ChatStudio() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [modal, setModal] = useState<
-    "" | "voice" | "setup" | "script" | "compare"
+    "" | "voice" | "setup" | "script" | "compare" | "opening"
   >("");
   const [voiceName, setVoiceName] = useState("");
   const [sample, setSample] = useState<File | null>(null);
+  const [portrait, setPortrait] = useState<File | null>(null);
+  const recording = film?.runs.find((r) => r.recorded && r.voice === voice);
   const [consent, setConsent] = useState(false);
   const [accentConfirmed, setAccentConfirmed] = useState(false);
   const [sidebar, setSidebar] = useState(false);
@@ -353,7 +367,7 @@ export function ChatStudio() {
   ]);
   async function send(
     message: string,
-    intent: "chat" | "script" | "generate" | "compare" = "chat",
+    intent: "chat" | "script" | "generate" | "compare" | "test-line" = "chat",
     art_source: "midjourney" | "fal" = "midjourney",
   ) {
     if (!message.trim()) return;
@@ -368,13 +382,33 @@ export function ChatStudio() {
       const next = await request<FilmState>(
         "films/" + selected.id + "/messages",
         "POST",
-        { text: message, voice, intent, art_source, version: selected.version },
+        {
+          text: message,
+          voice,
+          intent,
+          art_source,
+          version: selected.version,
+          recording: intent === "test-line" ? recording?.id : undefined,
+        },
       );
       setFilm(next);
       setVoice(next.voice);
       setText("");
       setModal("");
       await refresh();
+    });
+  }
+  function saveOpening(selected: FilmState, image: File | null) {
+    return task(async () => {
+      const data = new FormData();
+      if (image) data.set("file", image);
+      const updated = await request<FilmState>(
+        "films/" + selected.id + "/opening?version=" + selected.version,
+        image ? "POST" : "DELETE",
+        image ? data : undefined,
+      );
+      setFilm(updated);
+      setPortrait(null);
     });
   }
   const status = (
@@ -644,9 +678,9 @@ export function ChatStudio() {
                           </>
                         ) : (
                           <p>
-                            This preview no longer matches the current script or
-                            narrator, or its file is missing. Generate a new
-                            preview before approving.
+                            The script, narrator or opening frame changed, or
+                            the preview is missing. Generate a new preview
+                            before approving.
                           </p>
                         )}
                       </div>
@@ -660,7 +694,7 @@ export function ChatStudio() {
                     {r.error && <p>{r.error}</p>}
                     <div className="cz-results">
                       {!!r.comparison && <Comparison run={r} />}
-                      {["short", "episode"]
+                      {["lip-test", "short", "episode"]
                         .filter((n) => r.outputs.includes(n + ".mp4"))
                         .map((n) => (
                           <Output key={n} run={r} name={n} />
@@ -719,6 +753,24 @@ export function ChatStudio() {
               >
                 <FileText size={14} />
                 Edit script
+              </button>
+              <button
+                disabled={busy || active}
+                onClick={() => {
+                  setPortrait(null);
+                  setModal("opening");
+                }}
+              >
+                {film.opening ? (
+                  <img
+                    className="cz-face"
+                    alt=""
+                    src={"/api/films/" + film.id + "/opening?v=" + film.opening}
+                  />
+                ) : (
+                  <ImageIcon size={14} />
+                )}
+                Opening frame
               </button>
               <button
                 disabled={busy || active}
@@ -843,11 +895,13 @@ export function ChatStudio() {
             aria-label={
               modal === "voice"
                 ? "Add your voice"
-                : modal === "compare"
-                  ? "Compare Scene 1"
-                  : modal === "script"
-                    ? "Edit script"
-                    : "Studio connections"
+                : modal === "opening"
+                  ? "Opening frame"
+                  : modal === "compare"
+                    ? "Compare Scene 1"
+                    : modal === "script"
+                      ? "Edit script"
+                      : "Studio connections"
             }
           >
             <button
@@ -913,19 +967,96 @@ export function ChatStudio() {
                     </>
                   )}
               </>
+            ) : modal === "opening" && film ? (
+              <>
+                <h2>Opening frame</h2>
+                <p>
+                  Choose a vertical image with one clear face and visible lips.
+                  New previews and comparisons start here and reuse the
+                  character’s design across shots.
+                </p>
+                {film.opening && (
+                  <img
+                    className="cz-portrait"
+                    src={"/api/films/" + film.id + "/opening?v=" + film.opening}
+                    alt="Saved opening frame"
+                  />
+                )}
+                {film.opening && recording && !portrait && (
+                  <>
+                    <p>
+                      Try the first line from your last comparison with{" "}
+                      {catalog.voices.find((v) => v.id === voice)?.name}. Sync 3
+                      uses up to 8 seconds of fal credits, about $1. No other
+                      scenes will render.
+                    </p>
+                    <button
+                      className="cz-primary"
+                      disabled={busy || active}
+                      onClick={() =>
+                        send(
+                          "Test lip sync with the saved opening line only.",
+                          "test-line",
+                        )
+                      }
+                    >
+                      <AudioLines size={16} /> Test first line
+                    </button>
+                  </>
+                )}
+                {film.opening && !recording && (
+                  <p>
+                    To test one line, select the narrator from a completed Scene
+                    1 comparison for this script.
+                  </p>
+                )}
+                <label>
+                  {film.opening ? "Replace image" : "Choose image"} · 9:16, up
+                  to 12 MB
+                  <input
+                    key={film.opening || "new"}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp"
+                    onChange={(e) => setPortrait(e.target.files?.[0] || null)}
+                  />
+                </label>
+                <p>
+                  Saving a new frame is free. You’ll need a matching preview
+                  before you can approve an episode.
+                </p>
+                {portrait && (
+                  <button
+                    className="cz-primary"
+                    disabled={busy || active}
+                    onClick={() => saveOpening(film, portrait)}
+                  >
+                    Save opening frame
+                  </button>
+                )}
+                {film.opening && !portrait && (
+                  <button
+                    className="cz-light"
+                    disabled={busy || active}
+                    onClick={() => saveOpening(film, null)}
+                  >
+                    Remove saved frame
+                  </button>
+                )}
+              </>
             ) : modal === "compare" ? (
               <>
                 <Video />
                 <h2>Compare Scene 1</h2>
                 <p>
                   Watch the first scene in Gemini Omni Flash 1.2 and Veo 3.1.
-                  Both receive the same three checked Nano Banana Pro images and
-                  direction. You’ll hear the same narrator on both versions.
+                  Both start from the same three checked images. Sync 3 matches
+                  each mouth to the same recorded voice.
                 </p>
                 <p>
                   This uses credits for artwork, voice, visual checks and six
-                  8-second clips. The comparison ends after Scene 1. Your
-                  preview and approval stay unchanged.
+                  8-second clips, plus about 40 seconds of lip sync. The
+                  comparison ends after Scene 1. Your preview and approval stay
+                  unchanged.
                 </p>
                 <button
                   className="cz-primary"

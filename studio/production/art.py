@@ -32,7 +32,7 @@ class Review(BaseModel):
     clean_anatomy_and_no_text: bool
     clear_speaking_face_if_required: bool
     space_for_captions: bool
-    distinctive_painted_art: bool
+    expressive_materials_and_lighting: bool
     correction: str = Field(max_length=350)
 
 
@@ -50,7 +50,7 @@ class Casting(Review):
 CASTING_GUIDE = """
 This is the first casting image. There is no earlier design to match. Use the script as creative guidance.
 Keep the character in the right age range and honor the cultural and story context. Stage directions are actions
-that can unfold after the first instant. Do not require titles or graphics in the painting. Handedness,
+that can unfold after the first instant. Do not require titles or graphics in the image. Handedness,
 costume trim, wall placement and tiny accessories are artistic choices.
 Reject genuinely malformed hands, duplicated limbs, illegible faces, multi-panel layouts and poor artistry.
 Record the character and setting EXACTLY as they appear, down to silhouette, hair, clothes, props and light.
@@ -67,13 +67,14 @@ multiple camera angles, repeated characters or time steps within one canvas. A c
 with several distinct people is fine. The script and director's proposed staging are creative guides.
 Judge continuity against visible references. Reject a different face, age group, hairstyle, main outfit
 or location that clearly breaks the story. Accept variation in small accessories, trim, hand choice,
-perspective, lighting, posture, loose hair and fine brushwork. Never fail a frame just for deviating
+perspective, lighting, posture, loose hair and fine texture. Never fail a frame just for deviating
 from a stage direction. Report only flaws that visibly distract viewers or hurt readability.
 Check hands and facial construction, lettering, watermarks and signatures. For presenter shots,
 require one clearly visible, sufficiently large, near-frontal speaking face with unobstructed lips.
 For cutaways, no speaker is required. Keep faces and the focal gesture above the lower caption area.
-Require expressive, carefully composed painterly artwork with deliberate silhouettes, light,
-material texture and depth. Reject generic shiny 3D, stiff clip art or a muddled focal point.
+Look for sculpted 3D forms, tactile hair and textiles, soft skin shading and deliberate lighting.
+Stylized proportions, large eyes, rounded heads and small bodies are intentional. Reject flat clip art,
+waxy mannequin faces and distracting rendering defects. Honor the medium of an approved reference.
 If any check fails, give a concrete short correction. Otherwise use an empty correction."""
 
 
@@ -93,7 +94,7 @@ def panel_reason(image):
     return ""
 
 
-def inspect_file(path, ratio):
+def inspect_file(path, ratio, *, sanitize=False):
     try:
         with Image.open(path, formats=["JPEG", "PNG", "WEBP"]) as image:
             w, h = image.size
@@ -116,7 +117,7 @@ def inspect_file(path, ratio):
                     "Blank or low-contrast image. Use clearly separated values.",
                     None,
                 )
-            if image.format == "JPEG" and image.mode == "RGB":
+            if not sanitize and image.format == "JPEG" and image.mode == "RGB":
                 return "", path.read_bytes()
             out = io.BytesIO()
             image.convert("RGB").save(out, "JPEG", quality=97, subsampling=0)
@@ -168,7 +169,7 @@ def clean(value):
 def still_prompt(plan, scene):
     speaking = scene["framing"] == "presenter"
     subject = (
-        "One speaker in a medium close-up at eye level, face near frontal, mouth fully visible. "
+        "One speaker, chest up at eye level. Face fills at least one third of the frame height, near frontal, lips relaxed and clearly outlined, chin in view, hands below the collar. "
         if speaking
         else "A silent observational detail in the same world. "
     )
@@ -214,7 +215,7 @@ def draw(source, prompt, ratio, path, references, tick):
             payload["image_urls"] = [media_uri(ref, "image/jpeg") for ref in references]
             prompt = (
                 "Use the attached frames only as design references. Preserve the exact face, age, hairstyle, wardrobe, "
-                "body proportions and architecture of each returning subject. Match brush grain and palette. "
+                "body proportions and architecture of each returning subject. Match sculpted forms, skin shading, hair fibers, cloth weave, lens and palette. "
                 "Recompose the single requested view. Include only the listed cast. "
                 + prompt
             )
@@ -241,9 +242,20 @@ def approve_still(path, plan, scene, ratio, source, references, tick):
     if casting:
         key = digest((key + plan["screen_test"]).encode())
     reason = ""
-    for take in (1, 2):
+    opening = path.parents[2] / "opening.jpg"
+    pinned = path.name == "shot-01" and ratio == "9:16" and opening.is_file()
+    if pinned:
+        key = digest((key + digest(opening.read_bytes())).encode())
+    for take in (1,) if pinned else (1, 2):
         tick()
         raw = path / f"take-{take}.image"
+        if pinned:
+            if not raw.exists():
+                atomic_file(raw, opening.read_bytes())
+            if raw.read_bytes() != opening.read_bytes():
+                raise ProductionError(
+                    "Your saved opening frame has changed. Start a new preview."
+                )
         record = raw.with_suffix(".casting.json" if casting else ".review.json")
         if record.exists():
             verdict = json_file(record)
@@ -293,7 +305,7 @@ def approve_still(path, plan, scene, ratio, source, references, tick):
                 else:
                     review = editor(
                         REVIEW
-                        + " Compare actual designs in the supplied references. Allow a new gesture, hand position, camera angle and natural variation of brush strokes.",
+                        + " Compare actual designs in the supplied references. Allow a new gesture, hand position, camera angle and natural variation in fine texture.",
                         {"framing": scene["framing"], "composition": prompt},
                         Review,
                         images=images,
@@ -330,13 +342,15 @@ def approve_still(path, plan, scene, ratio, source, references, tick):
                 save_json(output.with_suffix(".source.json"), json_file(url))
             atomic_file(output, jpeg)
             return output
+    if pinned:
+        raise RejectedArtwork(f"Please adjust the saved opening frame. {reason}")
     raise RejectedArtwork(
         f"Artwork check stopped scene {int(path.name.split('-')[-1])} after two attempts. {reason} Revise the direction and generate a new preview."
     )
 
 
 class RejectedArtwork(ProductionError):
-    """Both candidate paintings actually failed review. No transport or service error."""
+    """Both candidate frames actually failed review. No transport or service error."""
 
 
 def subjects(scene):
@@ -411,7 +425,7 @@ def prepare_art(work, plan, short, source, update, tick):
             design = json_file(hero.parent / "design.json")
             if design["accepted"] != digest(hero.read_bytes()):
                 raise ProductionError(
-                    "The first painting no longer matches its recorded design."
+                    "The first frame no longer matches its recorded design."
                 )
             plan["characters"]["lead"] = design["character"]
             plan["locations"][scenes[0]["location"]] = design["setting"]
@@ -430,7 +444,7 @@ def prepare_art(work, plan, short, source, update, tick):
             continue
         target = work / f"shot-{n:02}" / "art.jpg"
         existing = [refs[key] for key in subjects(scene) if key in refs]
-        # Original paintings establish new settings. Nano Banana reuses approved
+        # Original frames establish new settings. Nano Banana reuses approved
         # designs whenever an actor or location has already appeared.
         service = "fal" if existing else source
         images = list(dict.fromkeys([*existing, refs["actor:lead"]]))

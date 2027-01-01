@@ -12,7 +12,7 @@ class MatchedModels(unittest.TestCase):
         self.direction = ab.Direction(
             presenter="An illustrator in blue.",
             setting="Sunny workshop.",
-            art_direction="Fine gouache.",
+            art_direction="Textured 3D.",
             scenes=[
                 ab.Beat(narration=n, visual="Single portrait.", motion="Waves a hand.")
                 for n in (
@@ -33,6 +33,41 @@ class MatchedModels(unittest.TestCase):
                 ab.plan_scene(self.script)["scenes"][0]["narration"], "Welcome!"
             )
 
+    def test_sync_failure_never_publishes_a_raw_take(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+
+            def fail(model, *_):
+                if model == ab.SYNC_VIDEO:
+                    raise ab.ProductionError("Sync failed")
+                return "https://example.org/raw"
+
+            with (
+                patch.object(ab, "editor", return_value=self.direction),
+                patch.object(ab, "prepare_art"),
+                patch.object(ab, "bind_sync"),
+                patch.object(ab, "common_voice", return_value=[200] * 3),
+                patch.object(ab, "duration", return_value=200 / 30),
+                patch.object(ab, "media_uri", return_value="data:fixture"),
+                patch.object(ab, "fal_result", side_effect=fail),
+                patch.object(ab, "finish") as finish,
+                self.assertRaisesRegex(ab.ProductionError, "Sync failed"),
+            ):
+                ab.compare(folder, self.script, "voice", lambda _: None)
+            finish.assert_not_called()
+            self.assertFalse((folder / "comparison.mp4").exists())
+
+    def test_cached_sync_must_match_exact_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clip = Path(tmp) / "veo.sync.mp4"
+            still, audio = Path(tmp) / "art.jpg", Path(tmp) / "voice.wav"
+            still.write_bytes(b"portrait")
+            audio.write_bytes(b"first")
+            ab.bind_sync(clip, still, audio)
+            audio.write_bytes(b"other")
+            with self.assertRaisesRegex(ab.ProductionError, "recording changed"):
+                ab.bind_sync(clip, still, audio)
+
     def test_matching_inputs_real_exports_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
@@ -48,7 +83,7 @@ class MatchedModels(unittest.TestCase):
                     "-i",
                     "color=c=navy:s=144x256:r=24",
                     "-t",
-                    "8",
+                    "6.667",
                     "-threads",
                     "1",
                     clip,
@@ -64,8 +99,12 @@ class MatchedModels(unittest.TestCase):
                         ab.save_json(d / "coverage.json", {"angle": "closer"})
 
             calls = {}
+            sync = {}
 
             def capture(model, payload, receipt, *args):
+                if model == ab.SYNC_VIDEO:
+                    sync[(receipt.parent.name, receipt.name)] = payload
+                    return "https://example.org/synced"
                 calls[(model, receipt.parent.name)] = payload
                 return "https://example.org/local"
 
@@ -84,12 +123,25 @@ class MatchedModels(unittest.TestCase):
             ):
                 for _ in range(2):
                     ab.compare(folder, self.script, "voice", lambda _: None)
-                self.assertEqual(submit.call_count, 6)
+                self.assertEqual(submit.call_count, 12)
+                self.assertEqual(len(sync), 6)
                 self.assertEqual(tts.call_count, 3)
                 for i in range(1, 4):
                     omni, veo = [
                         calls[(engine, f"shot-{i:02}")] for engine in ab.MODELS.values()
                     ]
+                    shot = f"shot-{i:02}"
+                    for key in ab.MODELS:
+                        args = sync[(shot, f"{key}.sync.receipt.json")]
+                        self.assertEqual(args["video_url"], "https://example.org/local")
+                        self.assertEqual(
+                            args["audio_url"],
+                            ab.media_uri(
+                                folder / "test" / "edit-0" / shot / "voice.wav",
+                                "audio/wav",
+                            ),
+                        )
+                        self.assertEqual(args["sync_mode"], "cut_off")
                     self.assertEqual(omni["image_url"], veo["image_url"])
                     self.assertEqual(omni["prompt"], veo["prompt"])
                     self.assertEqual(omni["duration"], 8)
