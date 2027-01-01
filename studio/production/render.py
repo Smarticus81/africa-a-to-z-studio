@@ -24,6 +24,7 @@ from .art import (
 from .providers import (
     ANIMATION_STYLE,
     DELIVERY_FPS,
+    LEGACY_SYNC_ERROR,
     LIMITED_ACCOUNT_CHECK,
     SYNC_PORTRAIT,
     ProductionError,
@@ -31,6 +32,7 @@ from .providers import (
     atomic_file,
     check_speech_access,
     check_voice_account,
+    diagnose_sync_receipt,
     download_media,
     editor,
     fal_asset,
@@ -759,8 +761,29 @@ def diagnose_paused_narration(store):
             )
 
 
+def diagnose_paused_sync(store):
+    # Older builds discarded fal's validation reason. Re-read only existing
+    # first-line results and leave both the receipt and paused state intact.
+    with store.connect() as db:
+        rows = db.execute(
+            "SELECT p.id FROM productions p JOIN line_tests t ON t.job=p.id "
+            "WHERE p.state='paused' AND p.error=? ORDER BY p.created DESC LIMIT 5",
+            (LEGACY_SYNC_ERROR,),
+        ).fetchall()
+    for row in rows:
+        path = store.directory / "productions" / row["id"] / "line.receipt.json"
+        message = diagnose_sync_receipt(path)
+        if message:
+            with store.connect() as db:
+                db.execute(
+                    "UPDATE productions SET error=? WHERE id=? AND state='paused' AND error=?",
+                    (message, row["id"], LEGACY_SYNC_ERROR),
+                )
+
+
 def run_jobs(store):
     diagnose_paused_narration(store)
+    diagnose_paused_sync(store)
     with store.connect() as db:
         db.execute("UPDATE productions SET state='queued' WHERE state='working'")
     while True:

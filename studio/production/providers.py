@@ -10,6 +10,8 @@ from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, Field
 
+from .sync_errors import sync_rejection
+
 
 class ProductionError(Exception):
     pass
@@ -116,6 +118,31 @@ def editor(instructions, material, schema, *, images=()):
 
 SYNC_VIDEO = "fal-ai/sync-lipsync/v3"
 SYNC_PORTRAIT = SYNC_VIDEO + "/image-to-video"
+LEGACY_SYNC_ERROR = f"fal result for {SYNC_PORTRAIT} returned HTTP 422. Check the provider account, credits and configured model."
+
+
+def diagnose_sync_receipt(receipt):
+    """Read only a stored queue result. Never call the submission endpoint."""
+    if not receipt.is_file() or not os.getenv("FAL_KEY"):
+        return None
+    try:
+        url = queue_url(json_file(receipt)["result"])
+        res = httpx.get(
+            url, headers={"Authorization": "Key " + os.environ["FAL_KEY"]}, timeout=12
+        )
+        if res.status_code == 422:
+            return sync_rejection(res)
+        logger.warning("Sync 3 result lookup HTTP %d", res.status_code)
+    except (httpx.HTTPError, ProductionError, OSError, ValueError, KeyError, TypeError):
+        logger.warning("Sync 3 result lookup unavailable")
+    return None
+
+
+def checked_fal(response, model, stage):
+    if response.status_code == 422 and model in {SYNC_PORTRAIT, SYNC_VIDEO}:
+        raise ProductionError(sync_rejection(response))
+    return checked(response, stage)
+
 
 ANIMATION_STYLE = (
     "Original cinematic 3D character animation, sculpted like a handmade miniature. "
@@ -443,7 +470,7 @@ def fal_request(model, payload, receipt, tick):
         )
         if 400 <= res.status_code < 500:
             pending.unlink(missing_ok=True)
-        data = checked(res, "fal submission").json()
+        data = checked_fal(res, model, "fal submission").json()
         save_json(
             receipt,
             {
@@ -471,8 +498,9 @@ def fal_request(model, payload, receipt, tick):
         raise ProductionError(
             "The video provider is still working. Resume to check the same request."
         )
-    return checked(
+    return checked_fal(
         httpx.get(queue_url(urls["result"]), headers=headers, timeout=90),
+        model,
         "fal result for " + model,
     ).json()
 
