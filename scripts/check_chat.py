@@ -228,17 +228,13 @@ def main():
                 expect(approve).to_have_count(0)
                 page.get_by_label("Narrator voice").select_option("warm")
                 expect(approve).to_be_enabled()
-                page.locator(".cz-run").screenshot(
-                    path=str(ROOT / "test-results/chat-approval.png")
-                )
+                page.screenshot(path=str(ROOT / "test-results/chat-approval.png"))
                 page.set_viewport_size({"width": 390, "height": 844})
                 expect(approve).to_be_visible()
                 assert page.evaluate(
                     "document.documentElement.scrollWidth <= innerWidth"
                 )
-                page.locator(".cz-run").screenshot(
-                    path=str(ROOT / "test-results/chat-review-mobile.png")
-                )
+                page.screenshot(path=str(ROOT / "test-results/chat-review-mobile.png"))
                 approve.click()
                 expect(approve).to_have_count(0)
                 expect(

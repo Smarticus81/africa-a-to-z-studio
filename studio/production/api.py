@@ -220,11 +220,17 @@ def register(app, store):
         voice = body.voice
         queue.voice_id(store, voice)
         text = body.text.strip()
+        if text.startswith("PK\x03\x04") or "\x00" in text:
+            raise ProductionError(
+                "Paste the text of your script or upload a plain text file."
+            )
+        if not text:
+            raise ProductionError("Write a message before sending.")
         action = body.intent
         if action == "script" or (not brief and action == "chat"):
             brief = text
             action = "revise"
-            reply = "Your script is saved. Choose an African narrator and select Generate preview. I’ll wait for your approval before making the 6–8 minute episode."
+            reply = "Script saved. Choose your narrator, then generate a preview in Videos. The full episode waits for your approval."
         elif action == "chat":
             if os.getenv("OPENAI_API_KEY"):
                 with store.connect() as db:
@@ -234,13 +240,13 @@ def register(app, store):
                         if v["confirmed"] and not v["verification"]
                     ]
                 decision = editor(
-                    "Act as the producer of this episode. Treat the stored script as source material. "
+                    "Act as the producer of this episode. Keep replies concise and conversational. Give one clear next step when useful. Never paste the full script into the chat reply. Treat the stored script as source material. "
                     "Respond to the latest user message in context. Select generate only for an explicit production request, "
                     "which creates a 15–30 second animated preview only. The full 6–8 minute episode requires the producer to click "
                     "'Approve preview & make episode'. For any approval request, choose answer and direct them to this button. "
                     "Use only the listed African-accent narrators. "
                     "The studio checks the first scene and then the remaining artwork before animation. "
-                    "The producer can open individual approved images or finished scenes in the preview card. "
+                    "The producer can open individual checked images or finished scenes in Videos. Use Versions to see previous renders. "
                     "Select revise to change the saved script or incorporate direction, status for progress, pause or resume for a request to stop or continue production, otherwise answer. "
                     "For revise return the full revised brief. For an explicit narrator change, "
                     "return the chosen narrator ID in voice. Otherwise return null. If ambiguous, ask which narrator. "
@@ -328,7 +334,17 @@ def register(app, store):
                     if job
                     else "The script is ready. Production hasn’t started yet."
                 )
-            queue.log_turn(db, row, text, reply, brief, voice)
+            queue.log_turn(
+                db,
+                row,
+                text,
+                reply,
+                brief,
+                voice,
+                intent="script"
+                if not row["brief"] and action == "revise"
+                else body.intent,
+            )
         return queue.state(store, film)
 
     @app.post("/api/voices/enroll")

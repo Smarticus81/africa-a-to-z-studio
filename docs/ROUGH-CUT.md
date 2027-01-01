@@ -17,7 +17,7 @@ npm ci
 npm run build
 ```
 
-One-command startup after setup:
+Start the API and local worker after setup.
 
 ```sh
 .venv/bin/python run.py
@@ -25,7 +25,7 @@ One-command startup after setup:
 
 On Windows, use `.venv\Scripts\python.exe` in place of `.venv/bin/python`. A Chromium executable must be discoverable as `chromium` or `chromium-browser` on PATH. The desktop installer and automatic system-dependency installation are later work.
 
-Open `http://127.0.0.1:3000` on the machine running the server. The launcher starts the API and a **separate** durable render worker, and stops the worker when the server exits. Default binding is loopback. For an authenticated Cloud preview, run `python3 run.py --host 0.0.0.0 --port 3000`; that build is still processing on the Cloud machine, not on your personal computer. Do not expose this producer API as a public contributor service: multi-user authentication and the private relay are outside milestone 1.
+This legacy editor is only available in local development. In another terminal, run `npm run dev -- --host 127.0.0.1 --port 5173 --strictPort` and open `http://127.0.0.1:5173/roughcut.html`. The normal studio on port 3000 opens producer chat. The launcher starts the API and a **separate** durable render worker, and stops the worker when the server exits. Default binding is loopback. For an authenticated Cloud preview, run `python3 run.py --host 0.0.0.0 --port 3000`; that build is still processing on the Cloud machine, not on your personal computer. Do not expose this producer API as a public contributor service: multi-user authentication and the private relay are outside milestone 1.
 
 The existing prepared workspace can use `python3 run.py` directly. To work on the UI, run the production API on port 3000 and `npm run dev -- --host 127.0.0.1 --port 5173 --strictPort` in another terminal; Vite proxies `/api` locally. Rebuild the frontend after edits for the regular launcher.
 

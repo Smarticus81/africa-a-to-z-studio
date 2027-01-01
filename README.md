@@ -6,6 +6,12 @@
 
 Approval is saved against the exact preview, script, opening frame and voice. It survives restarts. A changed script, opening frame or narrator needs a fresh preview. Starting a new preview retires the previous pending version. Incomplete jobs from the earlier automatic workflow are archived with their existing files.
 
+## Your workspace
+
+Use **Productions** to switch films. On a phone, use the menu in the top left. Chat shows the last two exchanges and a **Show earlier messages** button for older conversations. Select a script in the conversation to read that version or choose **Edit script** to change the current one. Enter sends a message and Shift + Enter adds a line. Draft messages stay with each film until you leave or lock the studio.
+
+**Videos** shows one production at a time. Choose **Versions** to open an older comparison, lip sync test or preview. Download the selected video using **Download MP4**. On phones, switch between **Chat** and **Videos**. Before the first render the video tab is called **Make preview**.
+
 ## Production
 
 **Opening frame** lets you save a 9:16 portrait for a specific film. Use a JPEG, PNG or WebP up to 12 MB with a short side of at least 512 pixels. Choose a clear, near-frontal face with the mouth unobstructed. The studio checks for blank frames and panels locally. It saves the portrait on the private volume. Each production keeps its own copy. On a new preview or comparison, the editor uses the portrait for planning. A rejected portrait pauses the job for your review. It is never silently redrawn.
@@ -51,7 +57,7 @@ The production API stays locked until a password is set. This deployment is one 
 
 ### Midjourney connection
 
-Use a server authorized for your account and artwork. It receives art direction and may receive reference images. Check the server’s privacy settings before using unpublished material. Put credentials in Railway only. An empty endpoint leaves Midjourney disconnected. If only Midjourney is missing, **Generate preview** opens **Studio connections**. Choose **Generate with Nano Banana + Veo** to explicitly use Nano Banana Pro for all images in this production. A failed Midjourney request never switches providers automatically.
+Use a server authorized for your account and artwork. It receives art direction and may receive reference images. Check the server’s privacy settings before using unpublished material. Put credentials in Railway only. An empty endpoint leaves Midjourney disconnected. If only Midjourney is missing, **Generate preview** shows a choice of artwork provider. Choose **Generate with Nano Banana + Veo** to explicitly use Nano Banana Pro for all images in this production. A failed Midjourney request never switches providers automatically.
 
 The MCP client discovers `midjourney_imagine`, `imagine` or `generate_image`. Set `MIDJOURNEY_MCP_TOOL` for a different creation tool. The tool must accept `prompt` and may use `aspect_ratio` or `aspectRatio`. It must return one usable image as MCP image content, base64, an HTTPS URL, an image list or a task ID. A contact sheet fails review. For asynchronous jobs, set `MIDJOURNEY_MCP_STATUS_TOOL` to the read-only status tool (default `get_task`) accepting `task_id`, `job_id`, `taskId` or `id`. Downloads allow only the configured MCP hostname, `cdn.midjourney.com`, `images.midjourney.com` and any trusted hosts explicitly listed in `MIDJOURNEY_IMAGE_HOSTS` (comma-separated). Media downloads do not receive the MCP bearer token.
 
@@ -73,6 +79,6 @@ npm run build
 .venv/bin/python run.py
 ```
 
-Open http://127.0.0.1:3000. The local storyboard editor remains under **Storyboard editor**. Chat accepts a script without provider keys and explains which services need connecting. Run the backend suite with `python -m unittest discover -s tests -v` and the chat and approval check with `python scripts/check_chat.py`. Provider tests use fixtures, not paid calls. A live test requires funded credentials and a consented sample to test cloning.
+Open http://127.0.0.1:3000. The production build opens directly into chat, including from old storyboard bookmarks. The independent rough-cut editor remains available in local development only. Chat accepts a script without provider keys and explains which services need connecting. Run the backend suite with `python -m unittest discover -s tests -v` and the chat checks with `python scripts/check_chat.py` and `python scripts/check_history.py`. Provider tests use fixtures, not paid calls. A live test requires funded credentials and a consented sample to test cloning.
 
 The original local workflow is documented in [the rough-cut guide](docs/ROUGH-CUT.md).

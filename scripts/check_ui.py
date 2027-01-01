@@ -16,16 +16,19 @@ from tests.test_pipeline import test_signal
 
 
 def main():
-    port=3101
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1',port))
+    with socket.socket() as sock, socket.socket() as vite:
+        sock.bind(('127.0.0.1',0))
+        vite.bind(('127.0.0.1',0))
+        port=sock.getsockname()[1]
+        web_port=vite.getsockname()[1]
     screenshots=ROOT/'test-results'
     screenshots.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         env={**os.environ,'STUDIO_DATA':directory}
         log=(screenshots/'ui-server.log').open('w')
         server=subprocess.Popen([sys.executable,'run.py','--port',str(port)],cwd=ROOT,env=env,stdout=log,stderr=log)
-        base=f'http://127.0.0.1:{port}'
+        base=f'http://127.0.0.1:{web_port}'
+        ui=subprocess.Popen(['node','node_modules/vite/bin/vite.js','--host','127.0.0.1','--port',str(web_port),'--strictPort'],cwd=ROOT,env={**env,'STUDIO_DEV_PORT':str(port)},stdout=log,stderr=log)
         try:
             for _ in range(100):
                 try:
@@ -44,7 +47,7 @@ def main():
                     else:
                         route.continue_()
                 page.route('**/*',network)
-                page.goto(base+"?view=editor")
+                page.goto(base+"/roughcut.html")
                 expect(page.get_by_role('heading',name='Two ways to say hello')).to_be_visible()
                 expect(page.locator('.stage')).to_be_visible()
                 page.locator('.stage').evaluate('(img)=>img.decode()')
@@ -97,6 +100,8 @@ L02 | test | en | Draft caption.
                 print('PASS: desktop/mobile layout, script diff/import, shot navigation/playback, audio import/trim, real rendered video, and final-release blocking. No external browser requests or JavaScript errors.')
                 browser.close()
         finally:
+            ui.terminate()
+            ui.wait(timeout=10)
             server.terminate()
             try:server.wait(timeout=15)
             except subprocess.TimeoutExpired:server.kill()

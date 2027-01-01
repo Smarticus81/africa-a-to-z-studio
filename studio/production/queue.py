@@ -151,7 +151,7 @@ def state(store, film):
         ).fetchone()
         row["opening"] = opening[0] if opening else None
         runs = db.execute(
-            "SELECT p.id,p.state,p.step,p.error,p.voice,r.preview_sha256,r.approved_at,"
+            "SELECT p.id,p.created,p.state,p.step,p.error,p.voice,r.preview_sha256,r.approved_at,"
             "a.source AS art_source, c.job IS NOT NULL AS comparison, "
             "(p.brief=f.brief AND p.voice=f.voice AND o.digest IS ?) AS current, "
             "t.job IS NOT NULL AS line_test, (p.brief=f.brief) AS same_script "
@@ -200,10 +200,13 @@ def state(store, film):
     return row
 
 
-def log_turn(db, row, user, reply, brief, voice):
+def log_turn(db, row, user, reply, brief, voice, *, intent="chat"):
     messages = json.loads(row["messages"])
     messages.extend(
-        [{"role": "user", "text": user}, {"role": "assistant", "text": reply}]
+        [
+            {"role": "user", "text": user, "intent": intent},
+            {"role": "assistant", "text": reply},
+        ]
     )
     result = db.execute(
         "UPDATE films SET messages=?,brief=?,voice=?,version=version+1 WHERE id=? AND version=?",
@@ -297,10 +300,10 @@ def begin(
     db.execute("INSERT INTO art_jobs VALUES (?,?)", (job, source))
     if comparison:
         db.execute("INSERT INTO scene_comparisons VALUES (?)", (job,))
-        return "I’ll compare Scene 1 in Gemini Omni Flash 1.2 and Veo 3.1 with matching images and voice. This test stops after Scene 1 and cannot approve the episode."
+        return "I’ll compare Scene 1 with the same images and voice. You can watch both versions in Videos. This test stops after Scene 1."
     service = "Midjourney" if source == "midjourney" else "Nano Banana Pro"
     opening = "your saved opening frame" if pinned else f"Scene 1 from {service}"
-    return f"I’ll check {opening} first. You can open each scene as it passes. Once the artwork passes, I’ll animate action with Veo and sync the speaking shots to your narrator. I’ll wait for your approval before making the episode."
+    return f"I’ll check {opening} first. Each scene appears in Videos as it’s ready. I’ll wait for your approval before making the episode."
 
 
 def resolve_voice(db, choice):
