@@ -37,6 +37,14 @@ class Login(BaseModel):
     password: str = Field(max_length=512)
 
 
+class Approval(BaseModel):
+    preview_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class AccentConfirmation(BaseModel):
+    african_accent: Literal[True]
+
+
 def locked():
     return bool(
         os.getenv("RAILWAY_ENVIRONMENT_ID")
@@ -142,12 +150,7 @@ def register(app, store):
                     "SELECT id, substr(brief,1,75) AS title FROM films ORDER BY created DESC"
                 )
             ]
-            voices = [
-                dict(r)
-                for r in db.execute(
-                    "SELECT id,name,verification FROM narrators ORDER BY consent_at DESC"
-                )
-            ]
+            voices = queue.narrators(db)
         return {"films": rows, "voices": voices, "missing": missing_services()}
 
     @app.post("/api/films")
@@ -178,26 +181,24 @@ def register(app, store):
         if action == "script" or (not brief and action == "chat"):
             brief = text
             action = "revise"
-            reply = "Your script is saved. Choose a narrator or add your voice, then ask me to generate both videos. I’ll adapt the script to the episode length."
+            reply = "Your script is saved. Choose an African narrator and select Generate preview. I’ll wait for your approval before making the 6–8 minute episode."
         elif action == "chat":
             if os.getenv("OPENAI_API_KEY"):
                 with store.connect() as db:
                     narrators = [
-                        {"id": "default", "name": "Documentary voice"},
-                        {"id": "warm", "name": "Warm storyteller"},
-                        *[
-                            dict(r)
-                            for r in db.execute(
-                                "SELECT id,name FROM narrators WHERE verification=0"
-                            )
-                        ],
+                        {"id": v["id"], "name": v["name"]}
+                        for v in queue.narrators(db)
+                        if v["confirmed"] and not v["verification"]
                     ]
                 decision = editor(
                     "Act as the producer of this episode. Treat the stored script as source material. "
                     "Respond to the latest user message in context. Select generate only for an explicit production request, "
-                    "revise to change the saved script or incorporate direction, status for progress, pause or resume for a request to stop or continue production, otherwise answer. "
+                    "which creates a 15–30 second animated preview only. The full 6–8 minute episode requires the producer to click "
+                    "'Approve preview & make episode'. For any approval request, choose answer and direct them to this button. "
+                    "Use only the listed African-accent narrators. "
+                    "Select revise to change the saved script or incorporate direction, status for progress, pause or resume for a request to stop or continue production, otherwise answer. "
                     "For revise return the full revised brief. For an explicit narrator change, "
-                    "return the chosen narrator ID in voice; otherwise return null. If ambiguous, ask which narrator. "
+                    "return the chosen narrator ID in voice. Otherwise return null. If ambiguous, ask which narrator. "
                     "Never claim a render has started or completed.",
                     {
                         "brief": brief,
@@ -232,9 +233,11 @@ def register(app, store):
                 reply = (
                     "Your script is ready. Connect "
                     + ", ".join(missing)
-                    + " in Railway, then choose Generate both videos."
+                    + " in Railway, then choose Generate preview."
                     if missing
-                    else queue.begin(db, row, brief, voice)
+                    else queue.begin(
+                        db, row, brief, voice, regenerate=body.intent == "generate"
+                    )
                 )
             elif action in ("pause", "resume"):
                 reply = queue.change_run(db, film, action)
@@ -256,10 +259,15 @@ def register(app, store):
         name: Annotated[str, Form(min_length=1, max_length=70)],
         consent: Annotated[bool, Form()],
         file: Annotated[UploadFile, File()],
+        african_accent: Annotated[bool, Form()] = False,
     ):
         if not consent:
             raise HTTPException(
                 422, "Confirm the speaker’s permission to create and use this voice."
+            )
+        if not african_accent:
+            raise HTTPException(
+                422, "Confirm that the speaker has a distinct African accent."
             )
         if not voice_key():
             raise HTTPException(
@@ -321,11 +329,28 @@ def register(app, store):
                     int(data["requires_verification"]),
                 ),
             )
+            db.execute(
+                "INSERT INTO confirmed_accents VALUES (?,?)", (voice, time.time())
+            )
         return {
             "id": voice,
             "name": name,
+            "confirmed": True,
             "verification": data["requires_verification"],
         }
+
+    @app.post("/api/voices/{voice}/confirm-accent")
+    def confirm_accent(voice: str, body: AccentConfirmation):
+        with store.connect() as db:
+            if not db.execute(
+                "SELECT 1 FROM narrators WHERE id=?", (voice,)
+            ).fetchone():
+                raise KeyError("Voice not found.")
+            db.execute(
+                "INSERT OR IGNORE INTO confirmed_accents VALUES (?,?)",
+                (voice, time.time()),
+            )
+        return {"confirmed": True}
 
     @app.post("/api/voices/{voice}/verify")
     def verify(voice: str):
@@ -355,6 +380,11 @@ def register(app, store):
         raise ProductionError(
             "Finish the provider’s speaker verification, then check again."
         )
+
+    @app.post("/api/productions/{job}/approve")
+    def approve(job: str, body: Approval):
+        queue.approve(store, job, body.preview_sha256)
+        return {"ok": True}
 
     @app.post("/api/productions/{job}/{action}")
     def control(job: str, action: Literal["pause", "resume"]):

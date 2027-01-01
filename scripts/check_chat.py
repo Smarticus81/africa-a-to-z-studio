@@ -1,8 +1,10 @@
 """Check the chat-first workflow against a temporary local workspace."""
 
+import hashlib
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -73,10 +75,13 @@ def main():
                 )
                 page.get_by_label("Send message").click()
                 expect(
-                    page.get_by_role("button", name="Generate both videos")
+                    page.get_by_role("button", name="Generate preview")
                 ).to_be_visible()
+                expect(
+                    page.get_by_label("Narrator voice").locator("option")
+                ).to_have_count(4)
                 page.get_by_label("Narrator voice").select_option("warm")
-                page.get_by_role("button", name="Generate both videos").click()
+                page.get_by_role("button", name="Generate preview").click()
                 expect(
                     page.get_by_text("Your script is ready. Connect", exact=False)
                 ).to_be_visible()
@@ -97,7 +102,75 @@ def main():
                     page.get_by_role("button", name="Create narrator")
                 ).to_be_disabled()
                 page.get_by_role("button", name="Close", exact=True).click()
+                # Seed the temporary workspace as if the worker had finished a preview.
+                # The approval button and the queue transition use the real HTTP API.
+                job = "a" * 32
+                folder = Path(work) / "productions" / job
+                folder.mkdir()
+                movie = folder / "short.mp4"
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        "color=c=navy:s=180x320:r=60",
+                        "-t",
+                        "15",
+                        "-c:v",
+                        "libx264",
+                        "-threads",
+                        "1",
+                        str(movie),
+                    ],
+                    check=True,
+                )
+                (folder / "short.vtt").write_text("WEBVTT\n\n")
+                with sqlite3.connect(Path(work) / "project.sqlite") as db:
+                    db.execute(
+                        "INSERT INTO productions SELECT ?,id,brief,voice,'awaiting_approval','Preview ready for review',NULL,1 FROM films",
+                        (job,),
+                    )
+                    db.execute(
+                        "INSERT INTO production_reviews VALUES (?,?,?,NULL)",
+                        (
+                            job,
+                            "BcpjRWrYhDBHmOnetmBl",
+                            hashlib.sha256(movie.read_bytes()).hexdigest(),
+                        ),
+                    )
+                page.reload()
+                approve = page.get_by_role(
+                    "button", name="Approve preview & make episode"
+                )
+                expect(approve).to_be_visible()
+                expect(page.locator("video")).to_have_count(1)
+                page.get_by_label("Narrator voice").select_option("default")
+                expect(approve).to_have_count(0)
+                page.get_by_label("Narrator voice").select_option("warm")
+                expect(approve).to_be_enabled()
+                page.locator(".cz-run").screenshot(
+                    path=str(ROOT / "test-results/chat-approval.png")
+                )
                 page.set_viewport_size({"width": 390, "height": 844})
+                expect(approve).to_be_visible()
+                assert page.evaluate(
+                    "document.documentElement.scrollWidth <= innerWidth"
+                )
+                page.locator(".cz-run").screenshot(
+                    path=str(ROOT / "test-results/chat-review-mobile.png")
+                )
+                approve.click()
+                expect(approve).to_have_count(0)
+                expect(
+                    page.get_by_text("Preview approved · Preparing full episode")
+                ).to_be_visible()
+                page.reload()
+                expect(
+                    page.get_by_text("Preview approved · Preparing full episode")
+                ).to_be_visible()
                 page.get_by_label("Open navigation").click()
                 expect(
                     page.get_by_role("button", name="New production")
@@ -110,7 +183,7 @@ def main():
                 assert not errors, errors
                 browser.close()
             print(
-                "PASS: password login, save script, voice choice, generation setup feedback, refresh, revise, clone consent dialog, mobile layout."
+                "PASS: login, script, voice choice, generation setup, refresh, revision, clone consent, review, explicit approval, mobile layout."
             )
         finally:
             server.terminate()

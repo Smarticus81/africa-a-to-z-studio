@@ -5,8 +5,11 @@ import math
 import os
 import subprocess
 import time
+from fractions import Fraction
 
 from .providers import (
+    ANIMATION_STYLE,
+    DELIVERY_FPS,
     LIMITED_ACCOUNT_CHECK,
     ProductionError,
     atomic_file,
@@ -19,7 +22,7 @@ from .providers import (
     plan_cut,
     save_json,
 )
-from .queue import init, voice_id
+from .queue import init, preview_digest, voice_id
 
 
 def ffmpeg(args):
@@ -105,7 +108,13 @@ def validated_cut(path, short):
     seconds = float(info["format"]["duration"])
     lo, hi = (15, 30) if short else (360, 480)
     size = (1080, 1920) if short else (1920, 1080)
-    if not lo <= seconds <= hi or (video["width"], video["height"]) != size:
+    if (
+        not lo <= seconds <= hi
+        or (video["width"], video["height"]) != size
+        # The concat demuxer rounds shot offsets to microseconds. An MP4
+        # timescale tick of rounding must not invalidate a 60 fps timeline.
+        or abs(Fraction(video["avg_frame_rate"]) - DELIVERY_FPS) > 0.01
+    ):
         raise ProductionError("The encoded cut did not meet its delivery profile.")
     if abs(float(video["duration"]) - float(audio["duration"])) > 0.15:
         raise ProductionError(
@@ -124,7 +133,12 @@ def shots_with_audio(folder, brief, short, voice, progress):
             progress(
                 "Adapting the script for the " + ("preview" if short else "episode")
             )
-            save_json(plan_path, plan_cut(brief, short, feedback).model_dump())
+            preview = None if short else json_file(folder.parent / "preview-plan.json")
+            plan = plan_cut(brief, short, feedback, preview).model_dump()
+            plan["scenes"][0]["framing"] = "presenter"
+            if preview:
+                plan["presenter"] = preview["presenter"]
+            save_json(plan_path, plan)
         plan = json_file(plan_path)
         times = []
         for n, scene in enumerate(plan["scenes"], 1):
@@ -151,6 +165,18 @@ def shots_with_audio(folder, brief, short, voice, progress):
     )
 
 
+def continuation_frame(clip):
+    """Hand the final pose to the next clip so a long action doesn't restart."""
+    frame = clip.with_suffix(".last.jpg")
+    if not frame.exists():
+        # Only decode the tail. The image muxer overwrites its target for
+        # each frame, leaving the final decoded frame in display order.
+        tmp = frame.with_suffix(".part.jpg")
+        ffmpeg(["-sseof", "-0.25", "-i", clip, "-an", "-q:v", "2", "-update", "1", tmp])
+        tmp.replace(frame)
+    return frame
+
+
 def assemble(folder, brief, voice, short, tick):
     label = "short" if short else "episode"
     final = folder / f"{label}.mp4"
@@ -163,6 +189,8 @@ def assemble(folder, brief, voice, short, tick):
         tick(("Preview" if short else "Episode") + " · " + msg)
 
     work, plan, times, speed = shots_with_audio(cut, brief, short, voice, update)
+    if short:
+        save_json(folder / "preview-plan.json", plan)
     w, h = (1080, 1920) if short else (1920, 1080)
     ratio = "9:16" if short else "16:9"
     master = folder / "presenter.jpg"
@@ -177,7 +205,8 @@ def assemble(folder, brief, voice, short, tick):
     fal_asset(
         still_model,
         {
-            "prompt": "Original cinematic educational film, natural light. Single adult presenter, visible face, frontal medium portrait. "
+            "prompt": ANIMATION_STYLE
+            + "Single original African adult presenter, expressive eyes, visible lips, frontal medium portrait. "
             + plan["presenter"],
             "image_size": "portrait_4_3",
             "output_format": "jpeg",
@@ -189,7 +218,7 @@ def assemble(folder, brief, voice, short, tick):
     segments = []
     cues = []
     offset = 0.0
-    for n, (scene, seconds) in enumerate(zip(plan["scenes"], times), 1):
+    for n, scene in enumerate(plan["scenes"], 1):
         path = work / f"shot-{n:02}"
         update(f"Animating scene {n} of {len(times)}")
         still = path / "art.jpg"
@@ -202,7 +231,7 @@ def assemble(folder, brief, voice, short, tick):
         fal_asset(
             scene_model,
             {
-                "prompt": direction + scene["visual"],
+                "prompt": ANIMATION_STYLE + direction + scene["visual"],
                 "image_urls": [media_uri(master, "image/jpeg")],
                 "aspect_ratio": ratio,
                 "output_format": "jpeg",
@@ -227,8 +256,7 @@ def assemble(folder, brief, voice, short, tick):
                 ]
             )
             temp.replace(audio)
-        frames = math.ceil(duration(audio) * 24)
-        length = frames / 24
+        length = math.ceil(duration(audio) * DELIVERY_FPS) / DELIVERY_FPS
         segment = path / "segment.mp4"
         if not segment.exists():
             if presenter:
@@ -238,32 +266,51 @@ def assemble(folder, brief, voice, short, tick):
                     {
                         "image_url": media_uri(still, "image/jpeg"),
                         "audio_url": media_uri(audio, "audio/mpeg"),
-                        "prompt": "Single continuous close-up. Precise lip articulation, subtle natural expression and gestures.",
+                        "prompt": (
+                            "Expressive 3D character animation. Exactly match lip shapes, jaw, pauses and breath to the supplied audio. "
+                            "Keep the mouth in clear view. Animate brows, eye focus, rhythmic hand gestures and body weight shifts "
+                            "on spoken beats. Fluid follow-through and gentle camera movement. Keep the same character design. "
+                            + scene["visual"][:240]
+                        ),
                     },
                     video,
                     "video",
                     silent_tick,
                 )
+                if abs(duration(video) - length) > 0.25:
+                    raise ProductionError(
+                        "The presenter clip drifted from the voice track. Check the performance before retrying."
+                    )
                 picture = ["-i", video]
             else:
                 # Generate enough camera coverage for the full line, without repeating or freezing a shot.
                 clips = []
-                for k in range(math.ceil(length / 10)):
+                clip_count = math.ceil(length / 8)
+                clip_seconds = max(3, math.ceil(length / clip_count))
+                for k in range(clip_count):
                     clip = path / f"motion-{k}.mp4"
                     motion = [
-                        "Wide establishing shot",
-                        "Detail insert",
-                        "Gentle tracking movement",
-                        "Overhead view",
-                        "Reverse angle",
-                        "Wide closing composition",
-                    ][k % 6]
+                        "Track the main action through layers of foreground and background",
+                        "Push into a close detail as the action develops",
+                        "Follow the result in a sweeping side view",
+                        "Crane over the action to reveal the surroundings",
+                        "Arc around the subject as the scene changes",
+                        "Pull back to reveal the outcome",
+                    ][(n // 2 - 1 + k) % 6]
+                    start = continuation_frame(path / clips[-1]) if k else still
+                    if k:
+                        motion = "Continue the action from this exact pose. " + motion
                     fal_asset(
                         motion_model,
                         {
-                            "start_image_url": media_uri(still, "image/jpeg"),
-                            "duration": "10",
-                            "prompt": motion + ". " + scene["visual"],
+                            "start_image_url": media_uri(start, "image/jpeg"),
+                            "duration": str(clip_seconds),
+                            "prompt": ANIMATION_STYLE
+                            + motion
+                            + ". Continuous purposeful movement from the first frame, expressive timing, "
+                            "anticipation, weight, follow-through and moving scenery. No speaking faces. "
+                            + scene["visual"][:1500],
+                            "negative_prompt": "live action, static frames, motionless illustration, slideshow, repeated loops, face distortion, flicker, text",
                             "generate_audio": False,
                         },
                         clip,
@@ -275,7 +322,15 @@ def assemble(folder, brief, voice, short, tick):
                     "".join("file '" + c + "'\n" for c in clips)
                 )
                 picture = ["-f", "concat", "-safe", "1", "-i", path / "coverage.txt"]
-            transform = f"fps=24,scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,tpad=stop_mode=clone:stop_duration=1"
+            for clip in [video] if presenter else [path / name for name in clips]:
+                stream = next(
+                    s for s in probe(clip)["streams"] if s["codec_type"] == "video"
+                )
+                if float(Fraction(stream["avg_frame_rate"])) < DELIVERY_FPS - 0.1:
+                    raise ProductionError(
+                        "The animation provider returned a lower frame rate than requested. Check the interpolation job."
+                    )
+            transform = f"fps={DELIVERY_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,tpad=stop_mode=clone:stop_duration=0.25"
             tmp = path / "segment.part.mp4"
             ffmpeg(
                 [
@@ -321,7 +376,7 @@ def assemble(folder, brief, voice, short, tick):
                     "A generated scene ended before the narration. Review the scene before retrying."
                 )
             tmp.replace(segment)
-        segments.append(segment)
+        segments.append(f"file '{segment.relative_to(cut)}'\nduration {length:.9f}\n")
         cues.extend(phrases(json_file(path / "timing.json"), offset, speed))
         offset += length
     update("Finishing picture, sound and captions")
@@ -341,9 +396,7 @@ def assemble(folder, brief, voice, short, tick):
         ).encode(),
     )
     listing = cut / "timeline.txt"
-    listing.write_text(
-        "".join("file '" + str(s.relative_to(cut)) + "'\n" for s in segments)
-    )
+    listing.write_text("".join(segments))
     tmp = folder / f"{label}.part.mp4"
     # Social players frequently strip caption tracks. Burn the short's captions into its vertical safe area.
     video_args = ["-c:v", "copy"]
@@ -394,7 +447,7 @@ def assemble(folder, brief, voice, short, tick):
     tmp.replace(final)
 
 
-def archive(folder, job):
+def archive(folder, job, short):
     if not os.getenv("STUDIO_S3_BUCKET"):
         return
     import boto3
@@ -408,7 +461,8 @@ def archive(folder, job):
         aws_secret_access_key=os.environ["STUDIO_S3_SECRET_ACCESS_KEY"],
         config=Config(s3={"addressing_style": "virtual"}),
     )
-    for name in ("short.mp4", "short.vtt", "episode.mp4", "episode.vtt"):
+    stem = "short" if short else "episode"
+    for name in (stem + ".mp4", stem + ".vtt"):
         client.upload_file(
             str(folder / name),
             os.environ["STUDIO_S3_BUCKET"],
@@ -491,14 +545,43 @@ def run_jobs(store):
             folder = store.directory / "productions" / row["id"]
             folder.mkdir(exist_ok=True)
             selected = voice_id(store, row["voice"])
-            for short in (True, False):
-                assemble(folder, row["brief"], selected, short, tick)
-            tick("Saving the finished videos")
-            archive(folder, row["id"])
             with store.connect() as db:
+                review = db.execute(
+                    "SELECT * FROM production_reviews WHERE job=?", (row["id"],)
+                ).fetchone()
+            if not review or review["provider_id"] != selected:
+                raise ProductionError(
+                    "The narrator has changed. Generate a fresh preview."
+                )
+            short = review["approved_at"] is None
+            if not short and (
+                preview_digest(folder) != review["preview_sha256"]
+                or not (folder / "preview-plan.json").is_file()
+                or not (folder / "presenter.jpg").is_file()
+            ):
+                raise ProductionError(
+                    "The approved preview or its artwork has changed. Generate a fresh preview."
+                )
+            tick(None)
+            assemble(folder, row["brief"], selected, short, tick)
+            tick("Saving the preview" if short else "Saving the episode")
+            archive(folder, row["id"], short)
+            digest = preview_digest(folder) if short else None
+            with store.connect() as db:
+                if short:
+                    db.execute(
+                        "UPDATE production_reviews SET preview_sha256=? WHERE job=? AND approved_at IS NULL",
+                        (digest, row["id"]),
+                    )
                 db.execute(
-                    "UPDATE productions SET state='ready',step='Both videos are ready',error=NULL WHERE id=? AND state='working'",
-                    (row["id"],),
+                    "UPDATE productions SET state=?,step=?,error=NULL WHERE id=? AND state='working'",
+                    (
+                        "awaiting_approval" if short else "ready",
+                        "Preview ready for review"
+                        if short
+                        else "Both videos are ready",
+                        row["id"],
+                    ),
                 )
         except Exception as exc:  # noqa: BLE001 - persist any per-job failure and keep serving the queue
             message = (

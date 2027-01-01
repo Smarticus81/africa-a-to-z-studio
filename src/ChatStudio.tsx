@@ -20,13 +20,22 @@ import {
 } from "lucide-react";
 import "./chat.css";
 
-type Voice = { id: string; name: string; verification: number };
+type Voice = {
+  id: string;
+  name: string;
+  verification: number;
+  confirmed: boolean;
+};
 type Run = {
   id: string;
   state: string;
   step: string;
   error: string | null;
   outputs: string[];
+  voice: string;
+  current: number;
+  preview_sha256: string | null;
+  approved_at: number | null;
 };
 type FilmState = {
   id: string;
@@ -117,11 +126,12 @@ export function ChatStudio() {
   const [voiceName, setVoiceName] = useState("");
   const [sample, setSample] = useState<File | null>(null);
   const [consent, setConsent] = useState(false);
+  const [accentConfirmed, setAccentConfirmed] = useState(false);
   const [sidebar, setSidebar] = useState(false);
   const [scriptEdit, setScriptEdit] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const file = useRef<HTMLInputElement>(null);
-  const bottom = useRef<HTMLDivElement>(null);
+  const latest = useRef<HTMLDivElement>(null);
   const currentFilm = useRef<string | null>(null);
   function openFilm(value: FilmState) {
     currentFilm.current = value.id;
@@ -185,8 +195,14 @@ export function ChatStudio() {
   }, [active, film?.id]);
   useEffect(() => {
     if (film?.messages.length)
-      bottom.current?.scrollIntoView({ block: "nearest" });
-  }, [film?.messages.length]);
+      latest.current?.scrollIntoView({
+        block: film.runs[0]?.state === "awaiting_approval" ? "start" : "center",
+      });
+  }, [
+    film?.id,
+    film?.messages.length,
+    film?.runs[0]?.state === "awaiting_approval",
+  ]);
   async function send(
     message: string,
     intent: "chat" | "script" | "generate" = "chat",
@@ -372,19 +388,19 @@ export function ChatStudio() {
                   What’s your <em>story?</em>
                 </h1>
                 <p>
-                  Paste your script and choose a voice. Your producer will
-                  create two cuts from the same story.
+                  Paste your script and choose an African narrator. Watch the
+                  animated preview, then approve it to start the full episode.
                 </p>
                 <div className="cz-formats">
                   <span>
-                    <Film size={18} />
-                    <strong>Full episode</strong>
-                    <small>6–8 min · Landscape</small>
+                    <Video size={18} />
+                    <strong>Vertical preview</strong>
+                    <small>15–30 sec · Shorts & Reels</small>
                   </span>
                   <span>
-                    <Video size={18} />
-                    <strong>Shorts & Reels</strong>
-                    <small>15–30 sec · Vertical</small>
+                    <Film size={18} />
+                    <strong>After approval</strong>
+                    <small>6–8 min · Full episode</small>
                   </span>
                 </div>
               </section>
@@ -410,19 +426,83 @@ export function ChatStudio() {
                     <p>{m.text}</p>
                   </article>
                 ))}
+                <div ref={latest} />
                 {film.runs.map((r) => (
-                  <section key={r.id} className="cz-run" aria-live="polite">
+                  <section
+                    key={r.id}
+                    className={"cz-run " + r.state}
+                    aria-live="polite"
+                  >
                     <div className="cz-runhead">
                       {r.state === "ready" ? (
                         <Check />
+                      ) : r.state === "queued" || r.state === "working" ? (
+                        <Loader2 className="cz-spin" />
                       ) : r.state === "paused" ? (
                         <CircleHelp />
                       ) : (
-                        <Loader2 className="cz-spin" />
+                        <Clapperboard />
                       )}
                       <strong>{r.step}</strong>
-                      <small>{r.state}</small>
+                      <small>
+                        {r.state === "awaiting_approval"
+                          ? "Awaiting approval"
+                          : r.state}
+                      </small>
                     </div>
+                    {r.state === "awaiting_approval" && (
+                      <div className="cz-review">
+                        <strong>
+                          {catalog.voices.find((v) => v.id === r.voice)?.name} ·
+                          60 fps
+                        </strong>
+                        {r.current &&
+                        voice === r.voice &&
+                        r.preview_sha256 &&
+                        r.outputs.includes("short.mp4") ? (
+                          <>
+                            <p>
+                              Listen for a distinct African accent and check the
+                              movement and lip sync. Approval starts the 6–8
+                              minute episode and uses provider credits.
+                            </p>
+                            <button
+                              className="cz-primary"
+                              disabled={busy || active}
+                              onClick={() =>
+                                task(async () => {
+                                  await request(
+                                    "productions/" + r.id + "/approve",
+                                    "POST",
+                                    { preview_sha256: r.preview_sha256 },
+                                  );
+                                  setFilm(await request("films/" + film.id));
+                                })
+                              }
+                            >
+                              <Check size={16} /> Approve preview &amp; make
+                              episode
+                            </button>
+                            <p>
+                              Want changes? Tell the producer in chat, then
+                              generate a new preview.
+                            </p>
+                          </>
+                        ) : (
+                          <p>
+                            This preview no longer matches the current script or
+                            narrator, or its file is missing. Generate a new
+                            preview before approving.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                    {r.approved_at !== null && (
+                      <p>
+                        Preview approved ·{" "}
+                        {new Date(r.approved_at * 1000).toLocaleString()}
+                      </p>
+                    )}
                     {r.error && <p>{r.error}</p>}
                     <div className="cz-results">
                       {["short", "episode"]
@@ -469,7 +549,6 @@ export function ChatStudio() {
                 ))}
               </>
             )}
-            <div ref={bottom} />
           </div>
         </div>
         <div className="cz-inputarea">
@@ -488,11 +567,14 @@ export function ChatStudio() {
               <button
                 disabled={busy || active}
                 onClick={() =>
-                  send("Generate the episode and vertical preview.", "generate")
+                  send(
+                    "Generate an animated preview for my review.",
+                    "generate",
+                  )
                 }
               >
                 <Clapperboard size={14} />
-                Generate both videos
+                {film.runs.length ? "Generate new preview" : "Generate preview"}
               </button>
             </div>
           )}
@@ -560,10 +642,8 @@ export function ChatStudio() {
                     else setVoice(e.target.value);
                   }}
                 >
-                  <option value="default">Documentary voice</option>
-                  <option value="warm">Warm storyteller</option>
                   {catalog.voices
-                    .filter((v) => !v.verification)
+                    .filter((v) => v.confirmed && !v.verification)
                     .map((v) => (
                       <option key={v.id} value={v.id}>
                         {v.name}
@@ -658,8 +738,9 @@ export function ChatStudio() {
                 <Mic />
                 <h2>Add your voice</h2>
                 <p>
-                  Upload 1–3 minutes of clean speech from one speaker.
-                  ElevenLabs uses this sample to create the narrator.
+                  Upload 1–3 minutes of clean speech from one speaker with a
+                  distinct African accent. ElevenLabs uses this sample to create
+                  the narrator.
                 </p>
                 <label>
                   Voice name
@@ -675,7 +756,11 @@ export function ChatStudio() {
                   <input
                     type="file"
                     accept="audio/*,.m4a,.webm"
-                    onChange={(e) => setSample(e.target.files?.[0] || null)}
+                    onChange={(e) => {
+                      setSample(e.target.files?.[0] || null);
+                      setConsent(false);
+                      setAccentConfirmed(false);
+                    }}
                   />
                 </label>
                 <label className="cz-check">
@@ -687,14 +772,29 @@ export function ChatStudio() {
                   I have the speaker’s explicit permission to clone this voice
                   with ElevenLabs and use it in these videos.
                 </label>
+                <label className="cz-check">
+                  <input
+                    type="checkbox"
+                    checked={accentConfirmed}
+                    onChange={(e) => setAccentConfirmed(e.target.checked)}
+                  />
+                  I confirm this speaker has a distinct, natural African accent.
+                </label>
                 <button
                   className="cz-primary"
-                  disabled={busy || !sample || !consent || !voiceName.trim()}
+                  disabled={
+                    busy ||
+                    !sample ||
+                    !consent ||
+                    !accentConfirmed ||
+                    !voiceName.trim()
+                  }
                   onClick={() =>
                     task(async () => {
                       const form = new FormData();
                       form.set("name", voiceName);
                       form.set("consent", "true");
+                      form.set("african_accent", "true");
                       form.set("file", sample!);
                       const v = await request<Voice>(
                         "voices/enroll",
@@ -704,6 +804,7 @@ export function ChatStudio() {
                       await refresh();
                       setSample(null);
                       setConsent(false);
+                      setAccentConfirmed(false);
                       if (v.verification)
                         throw Error(
                           "ElevenLabs requires speaker verification. Complete it there, then check below.",
@@ -716,7 +817,32 @@ export function ChatStudio() {
                   Create narrator
                 </button>
                 {catalog.voices
-                  .filter((v) => v.verification)
+                  .filter((v) => !v.confirmed)
+                  .map((v) => (
+                    <button
+                      className="cz-light"
+                      disabled={busy}
+                      key={v.id}
+                      onClick={() =>
+                        task(async () => {
+                          await request(
+                            "voices/" + v.id + "/confirm-accent",
+                            "POST",
+                            { african_accent: true },
+                          );
+                          await refresh();
+                          if (!v.verification) {
+                            setVoice(v.id);
+                            setModal("");
+                          }
+                        })
+                      }
+                    >
+                      I confirm {v.name} has a distinct African accent
+                    </button>
+                  ))}
+                {catalog.voices
+                  .filter((v) => v.confirmed && v.verification)
                   .map((v) => (
                     <button
                       className="cz-light"

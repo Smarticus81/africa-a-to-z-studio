@@ -93,24 +93,40 @@ def editor(instructions, material, schema):
     return schema.model_validate_json(content)
 
 
-def plan_cut(script, short, feedback=None):
+ANIMATION_STYLE = (
+    "Original feature-quality stylized 3D animation. Sculpted expressive characters, "
+    "clear silhouettes, hand-painted textures, rich color, soft global illumination and layered depth. "
+    "Draw authentic details from the specific African setting in the script. "
+    "Keep costumes, proportions and facial features consistent. No live action or photographic people. "
+)
+
+
+def plan_cut(script, short, feedback=None, preview=None):
     goal = (
-        "Make a self-contained 24 second vertical preview. Use 50–62 words in 2 or 3 scenes. End on a complete thought."
+        "Make a self-contained 24 second vertical preview. Use 50–62 words in 3 or 4 scenes. End on a complete thought."
         if short
-        else "Make a seven-minute episode. Use 980–1050 spoken words, in 30–40 scenes."
+        else "Make a seven-minute episode. Use 980–1050 spoken words in 40–50 scenes. "
+        "Continue the approved preview's character, setting, visual palette and narrative tone."
     )
     instruction = (
-        "You are directing an original educational film. "
+        "You are directing an original animated educational film. "
+        + ANIMATION_STYLE
         + goal
         + " Respect the source language, facts and intent. Keep supplied dialogue and names where possible. "
         "Adapt pacing and add examples grounded in the supplied material. Never invent quotations or sources. "
         "Choose an original fictional adult presenter, describe their appearance and costume consistently. "
-        "Alternate expressive single-presenter closeups with relevant action cutaways. Each scene has one speaking voice. "
-        "Write pure spoken text in narration and concrete subject, light, location, composition and motion in visual. "
+        "Open on a speaking presenter. Alternate expressive single-presenter closeups with relevant action cutaways. "
+        "Write for a narrator with a distinct natural African accent. Preserve names, local pronunciation and normal spelling. "
+        "Only the presenter speaks on camera. Write pure spoken text in narration. "
+        "Keep each spoken line short, usually 16–26 words, so the action changes frequently. "
+        "Direct every visual as an action with a starting pose, a change and a payoff. Specify the setting, "
+        "moving foreground, background action, expressive reactions and motivated camera moves. "
         "Favor centered compositions readable in the requested orientation. Avoid text overlays and background music."
     )
     return editor(
-        instruction, {"script": script, "timing_feedback": feedback}, FilmPlan
+        instruction,
+        {"script": script, "timing_feedback": feedback, "approved_preview": preview},
+        FilmPlan,
     )
 
 
@@ -142,7 +158,7 @@ def voice_error(response, operation):
         "key": "ElevenLabs rejected the API key. Copy an active ElevenLabs key into ELEVENLABS_API_KEY in Railway and apply the changes.",
         "permission": f"In ElevenLabs, allow {permission} on the API key used by this studio.",
         "quota": "ElevenLabs has reached a credit limit. Check the key’s spending cap and the workspace’s remaining credits.",
-        "voice": "This narrator is unavailable to the ElevenLabs account. Check voice access and speaker verification.",
+        "voice": "This narrator is unavailable to the ElevenLabs account. Add the selected narrator from the Voice Library on a supported plan, or choose a verified African-accent clone.",
         "model": "This ElevenLabs account cannot use the selected speech model. Check STUDIO_SPEECH_MODEL in Railway.",
         "plan": "ElevenLabs requires a different plan for this request. Check the account’s API access.",
         "activity": "ElevenLabs flagged unusual activity and blocked this request. Review the account with ElevenLabs support.",
@@ -338,14 +354,11 @@ def queue_url(value):
     return value
 
 
-def fal_asset(model, payload, output, kind, tick):
+def fal_result(model, payload, receipt, kind, tick):
     """Persist the request receipt before polling. Restarting resumes the same paid request."""
     import time
 
-    if output.exists():
-        return
-    receipt = output.with_suffix(".receipt.json")
-    pending = output.with_suffix(".sending")
+    pending = receipt.with_suffix(".sending")
     headers = {"Authorization": "Key " + os.environ["FAL_KEY"]}
     if not receipt.exists():
         if pending.exists():
@@ -395,6 +408,41 @@ def fal_asset(model, payload, output, kind, tick):
     url = item["url"]
     if urlparse(url).scheme != "https":
         raise ProductionError("The video provider returned an invalid media address.")
+    return url
+
+
+DELIVERY_FPS = 60
+
+
+def fal_asset(model, payload, output, kind, tick):
+    if output.exists():
+        return
+    if kind == "video":
+        # Interpolate each shot independently so motion never blends across a cut.
+        # Keep separate receipts so a failed download never resubmits either job.
+        interpolation = output.with_suffix(".interpolation.json")
+        source_url = None
+        if not interpolation.exists():
+            source_url = fal_result(
+                model, payload, output.with_suffix(".receipt.json"), kind, tick
+            )
+        url = fal_result(
+            "topaz/interpolate/video",
+            {
+                "video_url": source_url,
+                "model": "Aion",
+                "target_fps": DELIVERY_FPS,
+                "slowdown_factor": 1,
+                "H264_output": True,
+            },
+            interpolation,
+            kind,
+            tick,
+        )
+    else:
+        url = fal_result(
+            model, payload, output.with_suffix(".receipt.json"), kind, tick
+        )
     tmp = output.with_suffix(output.suffix + ".part")
     with (
         httpx.stream("GET", url, timeout=120, follow_redirects=True) as response,

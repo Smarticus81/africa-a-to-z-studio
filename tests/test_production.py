@@ -7,7 +7,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 
 from studio.api import create_app
-from studio.production import render
+from studio.production import providers, queue, render
 from studio.production.providers import ChatAction, FilmPlan, Scene
 from studio.store import Store
 
@@ -41,6 +41,9 @@ class ConversationTest(unittest.TestCase):
         ):
             for path in ["/api/films", "/api/episodes"]:
                 self.assertEqual(self.client.get(path).status_code, 401)
+            self.assertEqual(
+                self.client.post("/api/productions/test/approve").status_code, 401
+            )
             self.assertEqual(
                 self.client.post("/api/login", json={"password": "bad"}).status_code,
                 401,
@@ -152,7 +155,53 @@ class ConversationTest(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 422)
 
-    def test_worker_claims_production_and_delivers_both_cuts(self):
+    def test_only_african_narrators_and_confirmed_verified_clones(self):
+        catalog = self.client.get("/api/films").json()["voices"]
+        self.assertEqual(len(catalog), 3)
+        self.assertTrue(all("African" in v["name"] and v["confirmed"] for v in catalog))
+        with patch.dict(os.environ, {"STUDIO_DEFAULT_VOICE_ID": "other"}):
+            self.assertEqual(
+                queue.voice_id(self.store, "default"), "3CXhjuOwoUO854fMNdkd"
+            )
+        res = self.client.post(
+            "/api/voices/enroll",
+            data={"name": "Test", "consent": "true"},
+            files={"file": ("x.wav", b"x")},
+        )
+        self.assertEqual(res.status_code, 422)
+        self.assertIn("accent", res.json()["detail"])
+        with self.store.connect() as db:
+            db.execute(
+                "INSERT INTO narrators VALUES ('old','Older clone','provider-id',1,0)"
+            )
+        with self.assertRaises(providers.ProductionError):
+            queue.voice_id(self.store, "old")
+        url = "/api/voices/old/confirm-accent"
+        self.assertEqual(
+            self.client.post(url, json={"african_accent": False}).status_code, 422
+        )
+        self.assertEqual(
+            self.client.post(url, json={"african_accent": True}).status_code, 200
+        )
+        self.assertEqual(queue.voice_id(self.store, "old"), "provider-id")
+        with self.store.connect() as db:
+            db.execute("UPDATE narrators SET verification=1 WHERE id='old'")
+        with self.assertRaises(providers.ProductionError):
+            queue.voice_id(self.store, "old")
+
+    def test_legacy_auto_render_never_restarts(self):
+        with self.store.connect() as db:
+            db.execute(
+                "INSERT INTO productions VALUES ('old','film','script','warm','working','rendering',NULL,1)"
+            )
+        queue.init(self.store)
+        with self.store.connect() as db:
+            self.assertEqual(
+                db.execute("SELECT state FROM productions").fetchone()[0], "archived"
+            )
+            self.assertIn("Only a paused", queue.change_run(db, "film", "resume"))
+
+    def start_preview(self):
         film = self.client.post("/api/films").json()
         url = f"/api/films/{film['id']}/messages"
         self.client.post(
@@ -166,30 +215,238 @@ class ConversationTest(unittest.TestCase):
                 "FAL_KEY": "fixture",
             },
         ):
-            self.client.post(
+            result = self.client.post(
                 url, json={"text": "Generate both", "version": 1, "intent": "generate"}
             )
+        return f"/api/films/{film['id']}", result.json()["runs"][0]["id"]
 
-        def cut(folder, brief, voice, short, tick):
-            tick("Encoding")
-            name = "short" if short else "episode"
-            (folder / f"{name}.mp4").touch()
-            (folder / f"{name}.vtt").touch()
-
-        # Stop the worker at its first idle poll after it has finished the queued job.
+    def poll_worker(self):
         with (
-            patch.object(render, "assemble", side_effect=cut),
-            patch.object(render, "archive") as archive,
             patch.object(render.time, "sleep", side_effect=StopIteration),
             self.assertRaises(StopIteration),
         ):
             render.work(self.store)
-        archive.assert_called_once()
-        job = self.client.get(f"/api/films/{film['id']}").json()["runs"][0]
+
+    @staticmethod
+    def cut(folder, brief, voice, short, tick):
+        tick("Encoding")
+        name = "short" if short else "episode"
+        (folder / f"{name}.mp4").write_bytes(name.encode())
+        (folder / f"{name}.vtt").touch()
+        if short:
+            (folder / "preview-plan.json").write_text("{}")
+            (folder / "presenter.jpg").write_bytes(b"reference")
+
+    def test_worker_only_delivers_full_episode_after_explicit_approval(self):
+        film, job_id = self.start_preview()
+        control = "/api/productions/" + job_id
+        approve = control + "/approve"
+        bad = {"preview_sha256": "0" * 64}
+        self.assertEqual(self.client.post(approve, json=bad).status_code, 422)
+        with (
+            patch.object(render, "assemble", side_effect=self.cut) as cut,
+            patch.object(render, "archive") as archive,
+        ):
+            self.poll_worker()
+            job = self.client.get(film).json()["runs"][0]
+            self.assertEqual(job["state"], "awaiting_approval")
+            self.assertIsNone(job["approved_at"])
+            self.assertCountEqual(job["outputs"], ["short.mp4", "short.vtt"])
+            self.assertEqual(self.client.post(approve, json=bad).status_code, 422)
+            self.client.post(control + "/resume")
+            self.client.post(control + "/pause")
+            with patch("studio.production.api.missing_services", return_value=[]):
+                chat = self.client.post(
+                    film + "/messages",
+                    json={"text": "generate the full episode", "version": 2},
+                )
+                self.assertEqual(len(chat.json()["runs"]), 1)
+            self.poll_worker()
+            cut.assert_called_once()
+            self.assertTrue(cut.call_args.args[3])
+            payload = {"preview_sha256": job["preview_sha256"]}
+            for _ in range(2):
+                self.assertEqual(
+                    self.client.post(approve, json=payload).status_code, 200
+                )
+            self.client.post(control + "/pause")
+            self.poll_worker()
+            cut.assert_called_once()
+            self.client.post(control + "/resume")
+            self.poll_worker()
+            self.client.post(approve, json=payload)
+            self.poll_worker()
+            self.assertEqual(
+                [call.args[3] for call in cut.call_args_list], [True, False]
+            )
+            self.assertEqual(
+                [call.args[2] for call in archive.call_args_list], [True, False]
+            )
+            self.assertEqual(
+                cut.call_args_list[0].args[2], cut.call_args_list[1].args[2]
+            )
+        job = self.client.get(film).json()["runs"][0]
         self.assertEqual(job["state"], "ready")
+        self.assertIsNotNone(job["approved_at"])
         self.assertCountEqual(
             job["outputs"], ["short.mp4", "short.vtt", "episode.mp4", "episode.vtt"]
         )
+
+    def test_worker_rejects_changed_preview_narrator_or_script(self):
+        film, job_id = self.start_preview()
+        with (
+            patch.object(render, "assemble", side_effect=self.cut),
+            patch.object(render, "archive"),
+        ):
+            self.poll_worker()
+        job = self.client.get(film).json()["runs"][0]
+
+        def approve():
+            return self.client.post(
+                "/api/productions/" + job_id + "/approve",
+                json={"preview_sha256": job["preview_sha256"]},
+            )
+
+        path = self.store.directory / "productions" / job_id / "short.mp4"
+        path.write_bytes(b"changed")
+        self.assertEqual(approve().status_code, 422)
+        path.write_bytes(b"short")
+        for version, voice, text in [
+            (2, "warm", "The episode script"),
+            (3, "default", "New script"),
+        ]:
+            result = self.client.post(
+                film + "/messages",
+                json={
+                    "version": version,
+                    "intent": "script",
+                    "text": text,
+                    "voice": voice,
+                },
+            )
+            self.assertFalse(result.json()["runs"][0]["current"])
+            self.assertEqual(approve().status_code, 422)
+        self.assertEqual(
+            self.client.get(film).json()["runs"][0]["state"], "awaiting_approval"
+        )
+
+    def test_interpolates_once_per_video_and_resumes_download(self):
+        import httpx
+
+        output = Path(self.temp.name) / "performance.mp4"
+
+        def result(model, payload, receipt, kind, tick):
+            receipt.touch()
+            return "https://example.com/" + model
+
+        with (
+            patch.object(providers, "fal_result", side_effect=result) as submit,
+            patch.object(httpx, "stream") as download,
+        ):
+            download.return_value.__enter__.return_value = httpx.Response(
+                200, content=b"clip"
+            )
+
+            def create():
+                providers.fal_asset("avatar", {}, output, "video", lambda: None)
+
+            create()
+            create()
+            self.assertEqual(submit.call_count, 2)
+            model, request = submit.call_args.args[:2]
+            self.assertEqual(model, "topaz/interpolate/video")
+            self.assertEqual(request["target_fps"], 60)
+            self.assertEqual(request["slowdown_factor"], 1)
+            self.assertEqual(request["video_url"], "https://example.com/avatar")
+            output.unlink()
+            create()
+            self.assertEqual(submit.call_count, 3)
+            self.assertEqual(submit.call_args.args[0], model)
+
+    def test_worker_cannot_approve_a_superseded_take(self):
+        film, job_id = self.start_preview()
+        with (
+            patch.object(render, "assemble", side_effect=self.cut),
+            patch.object(render, "archive"),
+        ):
+            self.poll_worker()
+        job = self.client.get(film).json()["runs"][0]
+        with patch("studio.production.api.missing_services", return_value=[]):
+            response = self.client.post(
+                film + "/messages",
+                json={"version": 2, "intent": "generate", "text": "Another take"},
+            )
+        self.assertEqual(
+            [row["state"] for row in response.json()["runs"]], ["queued", "superseded"]
+        )
+        approval = self.client.post(
+            "/api/productions/" + job_id + "/approve",
+            json={"preview_sha256": job["preview_sha256"]},
+        )
+        self.assertEqual(approval.status_code, 422)
+
+    def test_worker_carries_approved_presenter_into_full_script(self):
+        root = Path(self.temp.name)
+        approved = {"presenter": "Character approved in the preview", "scenes": []}
+        providers.save_json(root / "preview-plan.json", approved)
+        plan = FilmPlan(
+            title="Test",
+            presenter="Different presenter",
+            scenes=[Scene(narration="Hello.", visual="A city.", framing="cutaway")]
+            * 40,
+        )
+        cut = root / "episode"
+        cut.mkdir()
+        with (
+            patch.object(render, "plan_cut", return_value=plan) as direct,
+            patch.object(render, "narrate", return_value=(b"voice", {})),
+            patch.object(render, "duration", return_value=10),
+        ):
+            _, script, _, _ = render.shots_with_audio(
+                cut, "story", False, "voice", lambda _: None
+            )
+        direct.assert_called_once_with("story", False, None, approved)
+        self.assertEqual(script["presenter"], approved["presenter"])
+        self.assertEqual(script["scenes"][0]["framing"], "presenter")
+
+    def test_worker_checks_smooth_motion_and_sync(self):
+        source = Path(self.temp.name) / "motion.mp4"
+        render.ffmpeg(
+            [
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x320:rate=60",
+                "-t",
+                "1",
+                "-threads",
+                "1",
+                source,
+            ]
+        )
+        image = render.continuation_frame(source)
+        self.assertEqual(render.probe(image)["streams"][0]["width"], 320)
+        video = {
+            "codec_type": "video",
+            "width": 1920,
+            "height": 1080,
+            "duration": "400.833268",
+            "avg_frame_rate": "369408000/6156799",
+        }
+        audio = {"codec_type": "audio", "duration": "400.859292"}
+        info = {"streams": [video, audio], "format": {"duration": "400.86"}}
+        with (
+            patch.object(render, "probe", return_value=info),
+            patch.object(render, "ffmpeg"),
+        ):
+            render.validated_cut("episode.mp4", False)
+            video["avg_frame_rate"] = "30/1"
+            with self.assertRaisesRegex(providers.ProductionError, "profile"):
+                render.validated_cut("episode.mp4", False)
+            video["avg_frame_rate"] = "60/1"
+            audio["duration"] = "401.0"
+            with self.assertRaisesRegex(providers.ProductionError, "durations"):
+                render.validated_cut("episode.mp4", False)
 
     def test_actual_vertical_and_wide_media_with_fixture_providers(self):
         from studio.production.providers import save_json
@@ -253,7 +510,7 @@ class ConversationTest(unittest.TestCase):
                     "-f",
                     "lavfi",
                     "-i",
-                    "color=c=navy:s=128x72:r=24",
+                    "color=c=navy:s=128x72:r=60",
                     "-t",
                     str(length),
                     "-c:v",
