@@ -229,6 +229,40 @@ class VisualTests(unittest.TestCase):
             art.parallel(range(8), fail, idle)
         self.assertEqual(started, [0])
 
+    def test_casting_checks_existing_painting_and_locks_actual_design(self):
+        first = self.work / "shot-01"
+        first.mkdir()
+        (first / "take-1.image").write_bytes(sample())
+        plan = self.plan.model_dump()
+        plan["screen_test"] = "A potter speaks."
+        casting = art.Casting(
+            **passed().model_dump(),
+            character="Potter in green.",
+            setting="An open studio.",
+            shots=[{"visual": "Wide view.", "motion": "Waving."}] * 3,
+        )
+
+        def make(source, prompt, ratio, path, refs, check):
+            self.assertIn("An open studio", prompt)
+            self.assertEqual(refs[0], first / "art.jpg")
+            path.write_bytes(sample())
+
+        with (
+            patch.object(art, "draw", side_effect=make) as draw,
+            patch.object(
+                art, "editor", side_effect=[casting, passed(), passed()]
+            ) as inspect,
+        ):
+            from copy import deepcopy
+
+            for _ in range(2):
+                working = deepcopy(plan)
+                art.prepare_art(self.work, working, True, "fal", idle, idle)
+                self.assertEqual(working["characters"]["lead"], "Potter in green.")
+                self.assertEqual(working["scenes"][1]["motion"], "Waving.")
+            self.assertEqual(draw.call_count, 2)
+            self.assertEqual(inspect.call_count, 3)
+
     def test_motion_check_blocks_topaz_on_drift(self):
         clip = self.work / "motion-0.mp4"
         still = self.work / "art.jpg"

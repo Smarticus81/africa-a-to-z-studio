@@ -305,6 +305,7 @@ def compare(folder, brief, voice, tick):
         update("Isolating the first scene and checking the dialogue")
         save_json(plan_path, plan_scene(brief))
     plan = json_file(plan_path)
+    plan["screen_test"] = first_scene(brief)
     prepare_art(work, plan, True, "fal", update, check)
     frames = common_voice(work, plan, voice, update)
     lock = Lock()
