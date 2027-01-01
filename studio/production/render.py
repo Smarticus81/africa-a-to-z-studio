@@ -1,6 +1,7 @@
 """Speech-led assembly. Every paid scene and completed cut is checkpointed on disk."""
 
 import json
+import logging
 import math
 import os
 import subprocess
@@ -761,23 +762,45 @@ def diagnose_paused_narration(store):
             )
 
 
+def unfinished_sync_receipts(folder):
+    """Skip completed performances and shots already sent to interpolation."""
+    if (folder / "line.receipt.json").is_file():
+        yield folder / "line.receipt.json"
+    for cut in ("short", "episode"):
+        for receipt in sorted(
+            (folder / cut).glob("edit-*/shot-*/performance.receipt.json")
+        ):
+            if not any(
+                (receipt.parent / f"performance.{suffix}").exists()
+                for suffix in ("mp4", "interpolation.json")
+            ):
+                yield receipt
+
+
 def diagnose_paused_sync(store):
     # Older builds discarded fal's validation reason. Re-read only existing
-    # first-line results and leave both the receipt and paused state intact.
+    # results and leave both the receipts and paused state intact.
     with store.connect() as db:
         rows = db.execute(
-            "SELECT p.id FROM productions p JOIN line_tests t ON t.job=p.id "
-            "WHERE p.state='paused' AND p.error=? ORDER BY p.created DESC LIMIT 5",
+            "SELECT id FROM productions WHERE state='paused' AND error=? ORDER BY created DESC LIMIT 5",
             (LEGACY_SYNC_ERROR,),
         ).fetchall()
+    if rows:
+        logging.getLogger(__name__).warning(
+            "Sync 3 checking saved results for %d paused production(s)", len(rows)
+        )
     for row in rows:
-        path = store.directory / "productions" / row["id"] / "line.receipt.json"
-        message = diagnose_sync_receipt(path)
-        if message:
+        folder = store.directory / "productions" / row["id"]
+        messages = []
+        for path in list(unfinished_sync_receipts(folder))[:4]:
+            message = diagnose_sync_receipt(path)
+            if message:
+                messages.append(message)
+        if messages:
             with store.connect() as db:
                 db.execute(
                     "UPDATE productions SET error=? WHERE id=? AND state='paused' AND error=?",
-                    (message, row["id"], LEGACY_SYNC_ERROR),
+                    (messages[0], row["id"], LEGACY_SYNC_ERROR),
                 )
 
 

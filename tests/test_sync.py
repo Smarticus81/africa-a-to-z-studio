@@ -72,6 +72,20 @@ class SyncTests(unittest.TestCase):
         for private in ("secret", "private", "test-key", "story"):
             self.assertNotIn(private, error + str(logs.output))
 
+    def test_only_unfinished_portrait_receipts_are_checked(self):
+        work = self.root / "short" / "edit-0"
+        for n in range(1, 5):
+            path = work / f"shot-{n:02}"
+            path.mkdir(parents=True)
+            providers.save_json(path / "performance.receipt.json", self.urls)
+            providers.save_json(path / "speech.receipt.json", self.urls)
+        (work / "shot-02" / "performance.mp4").touch()
+        (work / "shot-03" / "performance.interpolation.json").touch()
+        self.assertEqual(
+            [r.parent.name for r in render.unfinished_sync_receipts(self.root)],
+            ["shot-01", "shot-04"],
+        )
+
     def test_no_requests_for_missing_or_invalid_receipts(self):
         receipt = self.root / "line.receipt.json"
         with patch.object(httpx, "get") as read, patch.object(httpx, "post") as submit:
