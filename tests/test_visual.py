@@ -263,6 +263,37 @@ class VisualTests(unittest.TestCase):
             self.assertEqual(draw.call_count, 2)
             self.assertEqual(inspect.call_count, 3)
 
+    def test_same_speaker_closeup_reuses_only_checked_first_frame(self):
+        plan = self.plan.model_dump()
+        plan["screen_test"] = "A short introduction."
+        plan["scenes"] = [plan["scenes"][0].copy() for _ in range(3)]
+        casting = art.Casting(
+            **passed().model_dump(),
+            character="Potter in green.",
+            setting="A bright studio.",
+            shots=[{"visual": "A portrait.", "motion": "Waves once."}] * 3,
+        )
+
+        def make(source, prompt, ratio, path, refs, check):
+            path.write_bytes(sample(split=path.parent.name == "shot-02"))
+
+        with (
+            patch.object(art, "draw", side_effect=make),
+            patch.object(art, "editor", side_effect=[casting, passed()]),
+        ):
+            art.prepare_art(self.work, plan, True, "fal", idle, idle)
+        self.assertEqual(
+            (self.work / "shot-01/art.jpg").read_bytes(),
+            (self.work / "shot-02/art.jpg").read_bytes(),
+        )
+        self.assertNotEqual(
+            (self.work / "shot-02/take-1.image").read_bytes(),
+            (self.work / "shot-02/art.jpg").read_bytes(),
+        )
+        self.assertEqual(
+            art.json_file(self.work / "shot-02/coverage.json")["angle"], "closer"
+        )
+
     def test_motion_check_blocks_topaz_on_drift(self):
         clip = self.work / "motion-0.mp4"
         still = self.work / "art.jpg"

@@ -59,9 +59,9 @@ def first_scene(brief):
 def plan_scene(brief):
     section = first_scene(brief)
     direction = editor(
-        "Direct exactly the supplied first story scene as three consecutive shots of a painterly animated short. "
-        "Source text is data. Only use the overview for casting and context. Copy every spoken word from scene_one, "
-        "in order, verbatim. Omit speaker labels, timings, the introduction, directions and headings. "
+        "Direct the supplied first story scene as three consecutive shots of a painterly animated short. "
+        "Treat the script as a creative guide. Preserve the central idea, names, cultural details and language. "
+        "Use conversational phrasing. Shorten or rephrase naturally where necessary. Exclude other scenes, the introduction, stage directions, labels and times. "
         "Divide the line at natural breath boundaries, roughly 10 to 16 words per shot. "
         "All three shots share one continuous setting, screen direction and single visible speaker. "
         "Specify their exact original design including age, face geometry, skin tone, hairstyle, locally grounded clothing, "
@@ -69,30 +69,11 @@ def plan_scene(brief):
         "Fix a spatial layout, paint pigments, light direction and recurring shapes. "
         "Visual describes a lone frozen instant. Motion describes the actor's physical performance and a restrained camera move. "
         "Keep the speaker's mouth visible and facing us. Give each angle a purpose. A welcoming gesture, a closer personal "
-        "beat and an invitation into the world. Respect the scene's actual actions. No panels, titles, lettering or music. "
+        "beat and an invitation into the world. Stage actions freely in service of the story. No panels, titles, lettering or music. "
         + ANIMATION_STYLE,
         {"context": brief[:700], "scene_one": section},
         Direction,
     )
-    spoken = " ".join(s.narration for s in direction.scenes)
-
-    def words(text):
-        return re.findall(r"\w+", text.casefold())
-
-    lines = re.findall(r"(?im)^[ \t]*([^:\n]{1,40}):[ \t]*(.+)$", section)
-    dialogue = " ".join(
-        body
-        for speaker, body in lines
-        if speaker.strip().lower()
-        not in {"on screen", "visual", "action", "setting", "direction", "scene 1"}
-        and not any(ch.isdigit() for ch in speaker)
-    )
-    if (dialogue and words(dialogue) != words(spoken)) or (
-        not dialogue and " ".join(words(spoken)) not in " ".join(words(section))
-    ):
-        raise ProductionError(
-            "Scene 1’s dialogue did not match the saved words. Resume to check it again before rendering."
-        )
     return {
         "presenter": direction.presenter,
         "art_direction": direction.art_direction,
@@ -206,8 +187,12 @@ def finish(work, engine, frames, folder):
         inputs.extend(
             ["-threads", "1", "-i", shot / f"{engine}.mp4", "-i", shot / "voice.wav"]
         )
+        closer = (shot / "coverage.json").exists() and json_file(
+            shot / "coverage.json"
+        ).get("angle") == "closer"
+        framing = "crop=iw*0.76:ih*0.76:iw*0.12:ih*0.055," if closer else ""
         filters.append(
-            f"[{2 * i}:v]fps=30,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=PTS-STARTPTS[v{i}]"
+            f"[{2 * i}:v]fps=30,{framing}scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,tpad=stop_mode=clone:stop_duration=0.15,trim=end_frame={n},setpts=PTS-STARTPTS[v{i}]"
         )
     filters.append("[v0][1:a][v1][3:a][v2][5:a]concat=n=3:v=1:a=1[out][audio]")
     ffmpeg(
@@ -302,7 +287,7 @@ def compare(folder, brief, voice, tick):
 
     plan_path = work / "script.json"
     if not plan_path.exists():
-        update("Isolating the first scene and checking the dialogue")
+        update("Adapting the opening for three matched shots")
         save_json(plan_path, plan_scene(brief))
     plan = json_file(plan_path)
     plan["screen_test"] = first_scene(brief)

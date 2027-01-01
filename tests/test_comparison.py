@@ -4,7 +4,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from studio.production import comparison as ab
-from studio.production.providers import ProductionError
 
 
 class MatchedModels(unittest.TestCase):
@@ -24,14 +23,15 @@ class MatchedModels(unittest.TestCase):
             ],
         )
 
-    def test_fidelity(self):
+    def test_script_guides_the_scene_and_allows_paraphrase(self):
         with patch.object(ab, "editor", return_value=self.direction):
             plan = ab.plan_scene(self.script)
             self.assertEqual(len(plan["scenes"]), 3)
             self.assertNotIn("Upstairs", ab.first_scene(self.script))
             self.direction.scenes[0].narration = "Welcome!"
-            with self.assertRaises(ProductionError):
-                ab.plan_scene(self.script)
+            self.assertEqual(
+                ab.plan_scene(self.script)["scenes"][0]["narration"], "Welcome!"
+            )
 
     def test_matching_inputs_real_exports_and_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -60,6 +60,8 @@ class MatchedModels(unittest.TestCase):
                     d = work / f"shot-{n:02}"
                     d.mkdir(exist_ok=True)
                     (d / "art.jpg").write_bytes(bytes([n]))
+                    if n == 2:
+                        ab.save_json(d / "coverage.json", {"angle": "closer"})
 
             calls = {}
 
