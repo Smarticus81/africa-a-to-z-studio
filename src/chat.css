@@ -320,6 +320,31 @@
   flex-wrap: wrap;
   margin-bottom: 10px;
 }
+.cz-compare {
+  margin-top: 16px;
+}
+.cz-compare .cz-quick button[aria-pressed="true"] {
+  background: #28493e;
+  color: white;
+}
+.cz-compare div:last-child {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.cz-compare a {
+  font-size: 12px;
+  color: #28493e;
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.cz-compare p {
+  margin: 10px 0;
+}
+.cz-compare video {
+  max-height: 58vh;
+}
 .cz-quick button {
   border: 1px solid var(--line);
   background: transparent;

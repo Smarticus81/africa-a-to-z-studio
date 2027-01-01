@@ -29,7 +29,7 @@ from .providers import (
 
 class Message(BaseModel):
     text: str = Field(min_length=1, max_length=40000)
-    intent: Literal["chat", "generate", "script"] = "chat"
+    intent: Literal["chat", "generate", "script", "compare"] = "chat"
     voice: str = Field(default="default", max_length=80)
     art_source: Literal["midjourney", "fal"] = "midjourney"
     version: int
@@ -232,9 +232,15 @@ def register(app, store):
                 reply = "Your script is saved. The story editor needs its Railway key before I can apply conversational revisions."
         with store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if action == "generate":
+            if action in ("generate", "compare"):
                 missing = missing_services()
-                source = body.art_source if body.intent == "generate" else "midjourney"
+                source = (
+                    "fal"
+                    if action == "compare"
+                    else body.art_source
+                    if body.intent == "generate"
+                    else "midjourney"
+                )
                 if source == "fal" and "Midjourney" in missing:
                     missing.remove("Midjourney")
                 reply = (
@@ -251,6 +257,7 @@ def register(app, store):
                         voice,
                         regenerate=body.intent == "generate",
                         source=source,
+                        comparison=action == "compare",
                     )
                 )
             elif action in ("pause", "resume"):
@@ -433,6 +440,9 @@ def register(app, store):
             "short.vtt",
             "episode.mp4",
             "episode.vtt",
+            "omni.mp4",
+            "veo.mp4",
+            "comparison.mp4",
         }:
             raise KeyError("Output not found.")
         path = store.directory / "productions" / job / name

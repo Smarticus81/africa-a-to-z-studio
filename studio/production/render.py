@@ -701,6 +701,20 @@ def run_jobs(store):
                 raise ProductionError(
                     "The narrator has changed. Generate a fresh preview."
                 )
+            with store.connect() as db:
+                comparison = db.execute(
+                    "SELECT 1 FROM scene_comparisons WHERE job=?", (row["id"],)
+                ).fetchone()
+            if comparison:
+                from .comparison import compare
+
+                compare(folder, row["brief"], selected, tick)
+                with store.connect() as db:
+                    db.execute(
+                        "UPDATE productions SET state='ready',step='Scene 1 · Model comparison',error=NULL WHERE id=? AND state='working'",
+                        (row["id"],),
+                    )
+                continue
             short = review["approved_at"] is None
             if not short and (
                 preview_digest(folder) != review["preview_sha256"]

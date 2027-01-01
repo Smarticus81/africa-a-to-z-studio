@@ -27,6 +27,7 @@ type Voice = {
   confirmed: boolean;
 };
 type Run = {
+  comparison?: number;
   id: string;
   state: string;
   step: string;
@@ -120,7 +121,7 @@ function SceneStrip({ run }: { run: Run }) {
   if (!run.scenes.length) return null;
   return (
     <section className="cz-scenes">
-      <strong>Preview scenes</strong>
+      <strong>{run.comparison ? "Shot references" : "Preview scenes"}</strong>
       <span>
         {run.art_source === "midjourney"
           ? "Midjourney + Nano Banana"
@@ -146,7 +147,9 @@ function SceneStrip({ run }: { run: Run }) {
             ) : (
               <img src={root(index) + "art.jpg"} loading="lazy" alt="" />
             )}
-            <strong>Scene {index}</strong>
+            <strong>
+              {run.comparison ? "Shot" : "Scene"} {index}
+            </strong>
             <small>
               {status === "checking"
                 ? run.state === "working"
@@ -198,6 +201,60 @@ function SceneStrip({ run }: { run: Run }) {
   );
 }
 
+function Comparison({ run }: { run: Run }) {
+  const [view, setView] = useState("comparison");
+  const labels: Record<string, string> = {
+    comparison: "Side by side",
+    omni: "Gemini Omni Flash 1.2",
+    veo: "Veo 3.1",
+  };
+  const available = Object.keys(labels).filter((k) =>
+    run.outputs.includes(k + ".mp4"),
+  );
+  const choice = available.includes(view) ? view : available[0];
+  const root = "/api/productions/" + run.id + "/files/";
+  if (!choice) return null;
+  return (
+    <article className="cz-compare">
+      <div className="cz-quick">
+        {available.map((key) => (
+          <button
+            key={key}
+            aria-pressed={key === choice}
+            onClick={() => setView(key)}
+          >
+            {labels[key]}
+          </button>
+        ))}
+      </div>
+      <video
+        key={choice}
+        aria-label={labels[choice]}
+        controls
+        playsInline
+        preload="metadata"
+        src={root + choice + ".mp4"}
+      />
+      <p>
+        Same opening frames and voice. Compare the face, outfit and doorway
+        across all three shots.
+      </p>
+      <div>
+        {available.map((key) => (
+          <a
+            key={key}
+            download={"Scene-1-" + key + ".mp4"}
+            href={root + key + ".mp4"}
+          >
+            <ArrowDownToLine size={14} />
+            {labels[key]}
+          </a>
+        ))}
+      </div>
+    </article>
+  );
+}
+
 export function ChatStudio() {
   const [access, setAccess] = useState<Access | null>(null);
   const [password, setPassword] = useState("");
@@ -211,7 +268,9 @@ export function ChatStudio() {
   const [voice, setVoice] = useState("default");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [modal, setModal] = useState<"" | "voice" | "setup" | "script">("");
+  const [modal, setModal] = useState<
+    "" | "voice" | "setup" | "script" | "compare"
+  >("");
   const [voiceName, setVoiceName] = useState("");
   const [sample, setSample] = useState<File | null>(null);
   const [consent, setConsent] = useState(false);
@@ -294,7 +353,7 @@ export function ChatStudio() {
   ]);
   async function send(
     message: string,
-    intent: "chat" | "script" | "generate" = "chat",
+    intent: "chat" | "script" | "generate" | "compare" = "chat",
     art_source: "midjourney" | "fal" = "midjourney",
   ) {
     if (!message.trim()) return;
@@ -600,6 +659,7 @@ export function ChatStudio() {
                     )}
                     {r.error && <p>{r.error}</p>}
                     <div className="cz-results">
+                      {!!r.comparison && <Comparison run={r} />}
                       {["short", "episode"]
                         .filter((n) => r.outputs.includes(n + ".mp4"))
                         .map((n) => (
@@ -659,6 +719,13 @@ export function ChatStudio() {
               >
                 <FileText size={14} />
                 Edit script
+              </button>
+              <button
+                disabled={busy || active}
+                onClick={() => setModal("compare")}
+              >
+                <Video size={14} />
+                Compare Scene 1
               </button>
               <button
                 disabled={busy || active}
@@ -776,9 +843,11 @@ export function ChatStudio() {
             aria-label={
               modal === "voice"
                 ? "Add your voice"
-                : modal === "script"
-                  ? "Edit script"
-                  : "Studio connections"
+                : modal === "compare"
+                  ? "Compare Scene 1"
+                  : modal === "script"
+                    ? "Edit script"
+                    : "Studio connections"
             }
           >
             <button
@@ -843,6 +912,34 @@ export function ChatStudio() {
                       </button>
                     </>
                   )}
+              </>
+            ) : modal === "compare" ? (
+              <>
+                <Video />
+                <h2>Compare Scene 1</h2>
+                <p>
+                  Watch the first scene in Gemini Omni Flash 1.2 and Veo 3.1.
+                  Both receive the same three checked Nano Banana Pro images and
+                  direction. You’ll hear the same narrator on both versions.
+                </p>
+                <p>
+                  This uses credits for artwork, voice, visual checks and six
+                  8-second clips. The comparison ends after Scene 1. Your
+                  preview and approval stay unchanged.
+                </p>
+                <button
+                  className="cz-primary"
+                  disabled={busy || active}
+                  onClick={() =>
+                    send(
+                      "Compare Scene 1 with Gemini Omni Flash and Veo 3.1.",
+                      "compare",
+                      "fal",
+                    )
+                  }
+                >
+                  Generate both versions
+                </button>
               </>
             ) : modal === "script" ? (
               <>

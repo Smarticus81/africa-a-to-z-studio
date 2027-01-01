@@ -348,6 +348,57 @@ class ConversationTest(unittest.TestCase):
             self.assertEqual(self.client.get(root + "1/segment.mp4").status_code, 401)
             self.assertEqual(self.client.get(root + "1/art.jpg").status_code, 401)
 
+    def test_comparison_cannot_replace_or_approve_existing_preview(self):
+        film, original = self.start_preview()
+        with (
+            patch.object(render, "assemble", side_effect=self.cut),
+            patch.object(render, "archive"),
+        ):
+            self.poll_worker()
+        with patch(
+            "studio.production.api.missing_services", return_value=["Midjourney"]
+        ):
+            result = self.client.post(
+                film + "/messages",
+                json={
+                    "text": "Compare",
+                    "intent": "compare",
+                    "version": 2,
+                    "voice": "warm",
+                },
+            ).json()
+        run, prior = result["runs"]
+        self.assertTrue(run["comparison"])
+        self.assertEqual(prior["id"], original)
+        self.assertEqual(prior["state"], "awaiting_approval")
+
+        def simulate(folder, brief, voice, tick):
+            for name in ["comparison.mp4", "veo.mp4", "omni.mp4"]:
+                (folder / name).write_bytes(b"test")
+
+        with (
+            patch(
+                "studio.production.comparison.compare", side_effect=simulate
+            ) as compare,
+            patch.object(render, "assemble") as normal,
+        ):
+            self.poll_worker()
+            compare.assert_called_once()
+            normal.assert_not_called()
+        job = self.client.get(film).json()["runs"][0]
+        self.assertEqual(job["state"], "ready")
+        self.assertEqual(len(job["outputs"]), 3)
+        root = "/api/productions/" + run["id"]
+        self.assertEqual(
+            self.client.get(root + "/files/comparison.mp4").content, b"test"
+        )
+        self.assertEqual(
+            self.client.post(
+                root + "/approve", json={"preview_sha256": prior["preview_sha256"]}
+            ).status_code,
+            422,
+        )
+
     def test_worker_rejects_changed_preview_narrator_or_script(self):
         film, job_id = self.start_preview()
         with (

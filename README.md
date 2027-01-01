@@ -8,6 +8,8 @@ Approval is saved against the exact preview, script and voice. It survives resta
 
 ## Production
 
+**Compare Scene 1** creates a separate 20-second test of the first numbered, single-speaker scene. The studio checks the dialogue against your saved script, makes three Nano Banana Pro paintings and reviews each before any animation. Both Gemini Omni Flash 1.2 and Veo 3.1 receive the same three starting images, directions and timing through fal. This uses credits for six eight-second source clips, plus artwork, review and narration. The studio trims both edits to the same 20 seconds and replaces model sound with your selected African narrator. The actors receive spoken cues. The comparison preserves their original facial animation so lip timing can vary. It skips Topaz interpolation and the presenter replacement pass. Download the two individual 1080p edits or play them side by side. This test has no episode approval action.
+
 The built-in narrators are Sekou, Thandi and Danny from [ElevenLabs’ African accent collection](https://elevenlabs.io/text-to-speech/african-accent). These community voices require a paid plan with Voice Library API access. If a voice is unavailable, add the selected narrator to My Voices or choose another supported voice. The studio never substitutes a generic voice.
 
 If ElevenLabs explicitly declines a built-in voice on plan grounds, the studio requests the same Eleven v4 voice ID via fal. Speech and any necessary caption alignment then use fal credits. This route is saved for that production, including the episode after approval. It does not apply to clones, authentication errors, spending limits or ambiguous failures.

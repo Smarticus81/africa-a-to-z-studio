@@ -57,6 +57,8 @@ def init(store):
         CREATE TABLE IF NOT EXISTS art_jobs (
             job TEXT PRIMARY KEY REFERENCES productions(id), source TEXT NOT NULL
             CHECK (source IN ('midjourney','fal')));
+        CREATE TABLE IF NOT EXISTS scene_comparisons (
+            job TEXT PRIMARY KEY REFERENCES productions(id));
         """)
         # Old jobs used an unreviewed voice and automatically rendered both
         # cuts. Retain their downloads but never pick up that work on restart.
@@ -82,6 +84,8 @@ def conversation(db, film):
 
 def preview_scenes(folder):
     manifest = folder / "short" / "active.json"
+    if (folder / "test" / "active.json").is_file():
+        manifest = folder / "test" / "active.json"
     if not manifest.is_file():
         # Earlier finished previews have an edit plan and no QA manifest.
         # Only show shots from the edit that matches the delivered preview.
@@ -110,9 +114,10 @@ def state(store, film):
         row["messages"] = json.loads(row["messages"])
         runs = db.execute(
             "SELECT p.id,p.state,p.step,p.error,p.voice,r.preview_sha256,r.approved_at,"
-            "a.source AS art_source, (p.brief=f.brief AND p.voice=f.voice) AS current "
+            "a.source AS art_source, c.job IS NOT NULL AS comparison, (p.brief=f.brief AND p.voice=f.voice) AS current "
             "FROM productions p JOIN films f ON f.id=p.film LEFT JOIN production_reviews r ON r.job=p.id "
             "LEFT JOIN art_jobs a ON a.job=p.id "
+            "LEFT JOIN scene_comparisons c ON c.job=p.id "
             "WHERE p.film=? ORDER BY p.created DESC",
             (film,),
         )
@@ -135,6 +140,12 @@ def state(store, film):
                 for f in ("short.mp4", "short.vtt", "episode.mp4", "episode.vtt")
                 if (path / f).exists() and (path / (f.split(".")[0] + ".mp4")).exists()
             ]
+            if run["comparison"]:
+                run["outputs"] = [
+                    f
+                    for f in ("omni.mp4", "veo.mp4", "comparison.mp4")
+                    if (path / f).is_file()
+                ]
     return row
 
 
@@ -153,7 +164,9 @@ def log_turn(db, row, user, reply, brief, voice):
         )
 
 
-def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
+def begin(
+    db, row, brief, voice, *, regenerate=False, source="midjourney", comparison=False
+):
     if not brief.strip():
         raise ProductionError("Paste the script first so I have a story to produce.")
     active = db.execute(
@@ -164,6 +177,7 @@ def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
         return "Your production is already running. Its progress appears below."
     if (
         not regenerate
+        and not comparison
         and db.execute(
             "SELECT 1 FROM productions WHERE film=? AND state='awaiting_approval' AND brief=? AND voice=?",
             (row["id"], brief, voice),
@@ -171,11 +185,13 @@ def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
     ):
         return "Review the preview below. Click Approve preview & make episode to start the full video, or Generate new preview for another take."
     provider_id = resolve_voice(db, voice)
-    db.execute(
-        "UPDATE productions SET state='superseded',step='Earlier preview' "
-        "WHERE film=? AND state IN ('awaiting_approval','paused')",
-        (row["id"],),
-    )
+    if not comparison:
+        db.execute(
+            "UPDATE productions SET state='superseded',step='Earlier preview' "
+            "WHERE film=? AND state IN ('awaiting_approval','paused') "
+            "AND id NOT IN (SELECT job FROM scene_comparisons)",
+            (row["id"],),
+        )
     job = ident()
     db.execute(
         "INSERT INTO productions VALUES (?,?,?,?,?,?,NULL,?)",
@@ -185,7 +201,9 @@ def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
             brief,
             voice,
             "queued",
-            "Preparing the vertical preview",
+            "Preparing the Scene 1 comparison"
+            if comparison
+            else "Preparing the vertical preview",
             time.time(),
         ),
     )
@@ -194,6 +212,9 @@ def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
         (job, provider_id),
     )
     db.execute("INSERT INTO art_jobs VALUES (?,?)", (job, source))
+    if comparison:
+        db.execute("INSERT INTO scene_comparisons VALUES (?)", (job,))
+        return "I’ll compare Scene 1 in Gemini Omni Flash 1.2 and Veo 3.1 with matching images and voice. This test stops after Scene 1 and cannot approve the episode."
     service = "Midjourney" if source == "midjourney" else "Nano Banana Pro"
     return f"I’ll check Scene 1 from {service} first. You can open each scene as it passes. Once the artwork passes, I’ll animate action with Veo and sync the speaking shots to your narrator. I’ll wait for your approval before making the episode."
 
