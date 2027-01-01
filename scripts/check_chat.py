@@ -29,6 +29,7 @@ def main():
             "OPENAI_API_KEY": "",
             "ELEVENLABS_API_KEY": "",
             "FAL_KEY": "",
+            "MIDJOURNEY_MCP_URL": "",
         }
         server = subprocess.Popen(
             [
@@ -102,6 +103,22 @@ def main():
                     page.get_by_role("button", name="Create narrator")
                 ).to_be_disabled()
                 page.get_by_role("button", name="Close", exact=True).click()
+
+                # Show the opt-in rendered when only Midjourney is missing.
+                def without_mcp(route):
+                    response = route.fetch()
+                    data = response.json()
+                    data["missing"] = ["Midjourney"]
+                    route.fulfill(response=response, json=data)
+
+                page.route("**/api/films", without_mcp)
+                page.reload()
+                page.get_by_role("button", name="Generate preview").click()
+                expect(
+                    page.get_by_role("button", name="Generate with Nano Banana + Veo")
+                ).to_be_enabled()
+                page.get_by_role("button", name="Close", exact=True).click()
+                page.unroute("**/api/films", without_mcp)
                 # Seed the temporary workspace as if the worker had finished a preview.
                 # The approval button and the queue transition use the real HTTP API.
                 job = "a" * 32
@@ -128,9 +145,35 @@ def main():
                     check=True,
                 )
                 (folder / "short.vtt").write_text("WEBVTT\n\n")
+                shot = folder / "short/edit-0/shot-01"
+                shot.mkdir(parents=True)
+                (folder / "short/active.json").write_text('{"edit":"edit-0","count":4}')
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-v",
+                        "error",
+                        "-i",
+                        str(movie),
+                        "-frames:v",
+                        "1",
+                        str(shot / "art.jpg"),
+                    ],
+                    check=True,
+                )
+                (shot / "segment.mp4").hardlink_to(movie)
+                for n in range(2, 5):
+                    other = shot.parent / f"shot-{n:02}"
+                    other.mkdir()
+                    for name in ("art.jpg", "segment.mp4"):
+                        (other / name).hardlink_to(shot / name)
                 with sqlite3.connect(Path(work) / "project.sqlite") as db:
                     db.execute(
                         "INSERT INTO productions SELECT ?,id,brief,voice,'awaiting_approval','Preview ready for review',NULL,1 FROM films",
+                        (job,),
+                    )
+                    db.execute(
+                        "INSERT INTO art_jobs VALUES (?, 'midjourney')",
                         (job,),
                     )
                     db.execute(
@@ -147,6 +190,12 @@ def main():
                 )
                 expect(approve).to_be_visible()
                 expect(page.locator("video")).to_have_count(1)
+                page.get_by_role("button", name="Scene 1 Play scene").click()
+                expect(
+                    page.get_by_role("dialog", name="Preview scene 1").locator("video")
+                ).to_be_visible()
+                page.get_by_role("button", name="Close scene").click()
+                expect(approve).to_be_enabled()
                 page.get_by_label("Narrator voice").select_option("default")
                 expect(approve).to_have_count(0)
                 page.get_by_label("Narrator voice").select_option("warm")

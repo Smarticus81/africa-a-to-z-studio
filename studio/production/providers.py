@@ -37,12 +37,18 @@ class Scene(BaseModel):
     narration: str = Field(min_length=1, max_length=900)
     visual: str = Field(min_length=5, max_length=1500)
     framing: Literal["presenter", "cutaway"]
+    motion: str = Field(default="", max_length=600)
+    cast: list[str] = Field(default_factory=list, max_length=4)
+    location: str = Field(default="", max_length=80)
 
 
 class FilmPlan(BaseModel):
     title: str = Field(min_length=1, max_length=160)
     presenter: str = Field(min_length=10, max_length=900)
     scenes: list[Scene] = Field(min_length=1, max_length=50)
+    art_direction: str = Field(default="", max_length=650)
+    characters: dict[str, str] = Field(default_factory=dict, max_length=24)
+    locations: dict[str, str] = Field(default_factory=dict, max_length=24)
 
 
 class ChatAction(BaseModel):
@@ -59,6 +65,7 @@ def missing_services():
             ("story editor", "OPENAI_API_KEY"),
             ("voice studio", "ELEVENLABS_API_KEY"),
             ("video renderer", "FAL_KEY"),
+            ("Midjourney", "MIDJOURNEY_MCP_URL"),
         ]
         if not (voice_key() if key == "ELEVENLABS_API_KEY" else os.getenv(key))
     ]
@@ -72,13 +79,23 @@ def checked(response, label):
     return response
 
 
-def editor(instructions, material, schema):
+def editor(instructions, material, schema, *, images=()):
+    content = json.dumps(material, ensure_ascii=False)
+    if images:
+        content = [
+            {"type": "text", "text": content},
+            *[
+                {"type": "image_url", "image_url": {"url": url, "detail": "high"}}
+                for url in images
+            ],
+        ]
+    model = os.getenv("STUDIO_EDITOR_MODEL", "gpt-6.3-astra")
     response = httpx.post(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
         timeout=180,
         json={
-            "model": os.getenv("STUDIO_EDITOR_MODEL", "gpt-6.3-astra"),
+            "model": os.getenv("STUDIO_VISION_MODEL", model) if images else model,
             "messages": [
                 {
                     "role": "developer",
@@ -86,7 +103,7 @@ def editor(instructions, material, schema):
                     + " Return one JSON object matching this schema: "
                     + json.dumps(schema.model_json_schema()),
                 },
-                {"role": "user", "content": json.dumps(material, ensure_ascii=False)},
+                {"role": "user", "content": content},
             ],
             "response_format": {"type": "json_object"},
         },
@@ -98,10 +115,11 @@ def editor(instructions, material, schema):
 
 
 ANIMATION_STYLE = (
-    "Original feature-quality stylized 3D animation. Sculpted expressive characters, "
-    "clear silhouettes, hand-painted textures, rich color, soft global illumination and layered depth. "
-    "Draw authentic details from the specific African setting in the script. "
-    "Keep costumes, proportions and facial features consistent. No live action or photographic people. "
+    "An original hand-painted animated film. Matte gouache on textured paper, dry-brush edges, "
+    "ink contours that vary with weight, shapes carved out of light and shadow. Compose with "
+    "asymmetrical silhouettes, a single clear focal point, quiet negative space and atmospheric perspective. "
+    "Observed local materials and architecture. Convey emotion through specific gestures and eye lines. "
+    "No stock 3D mascot, glossy plastic, oversized glass eyes, photographic skin or ornamental clutter. "
 )
 
 
@@ -118,20 +136,54 @@ def plan_cut(script, short, feedback=None, preview=None):
         + goal
         + " Respect the source language, facts and intent. Keep supplied dialogue and names where possible. "
         "Adapt pacing and add examples grounded in the supplied material. Never invent quotations or sources. "
-        "Choose an original fictional adult presenter, describe their appearance and costume consistently. "
-        "Open on a speaking presenter. Alternate expressive single-presenter closeups with relevant action cutaways. "
+        "Write art_direction as a short visual guide grounded in this story's region. Specify three pigments plus "
+        "one accent color, recurring shape, light direction, time of day, and visual motif that changes meaning. "
+        "Define presenter as one original fictional character from the story. Lock age, face, hairstyle, "
+        "clothes, colors and signature detail. Respect the script's ages and relationship to the narrator. "
+        "Create characters and locations dictionaries, using stable short lowercase IDs. Always use the ID lead "
+        "for the presenter, even in silent cutaways. Give each character one immutable design with exact features, "
+        "age, hair, skin tone, silhouette, clothing and accessories. Locations must specify a fixed spatial layout, "
+        "architecture, recurring props and light direction. Reuse the same ID for every angle or detail of a place. "
+        "Use the approved IDs and descriptions when supplied. Assign one location ID and the exact cast IDs shown "
+        "to EVERY scene. Keep the lead alone in the first shot. Do not add unnamed copies or change an outfit. "
+        "Use at least one cutaway. Aim for 4 to 7 seconds of narration per cutaway and no more than 8. "
+        "Open on one speaking character. Cut between eye-level performance, tactile detail and environmental storytelling. "
         "Write for a narrator with a distinct natural African accent. Preserve names, local pronunciation and normal spelling. "
         "Only the presenter speaks on camera. Write pure spoken text in narration. "
         "Keep each spoken line short, usually 16–26 words, so the action changes frequently. "
-        "Direct every visual as an action with a starting pose, a change and a payoff. Specify the setting, "
-        "moving foreground, background action, expressive reactions and motivated camera moves. "
-        "Favor centered compositions readable in the requested orientation. Avoid text overlays and background music."
+        "For every scene, visual describes ONE frozen instant in one space, no sequence or transition. "
+        "Put every change over time exclusively in motion. Direct a specific action with anticipation, contact, "
+        "follow-through, secondary movement and at most one motivated camera move. Let quiet moments breathe. "
+        "Respect screen direction. Keep faces clear of the bottom quarter. Avoid on-screen text and music."
     )
-    return editor(
+    plan = editor(
         instruction,
         {"script": script, "timing_feedback": feedback, "approved_preview": preview},
         FilmPlan,
     )
+    if preview:
+        plan.characters.update(preview.get("characters", {}))
+        plan.locations.update(preview.get("locations", {}))
+        plan.presenter = preview["presenter"]
+    plan.characters["lead"] = plan.presenter
+    plan.scenes[0].framing = "presenter"
+    plan.scenes[0].cast = ["lead"]
+    if (
+        not plan.art_direction.strip()
+        or not any(scene.framing == "cutaway" for scene in plan.scenes)
+        or (short and not 3 <= len(plan.scenes) <= 4)
+        or any(
+            not scene.motion.strip()
+            or not plan.locations.get(scene.location, "").strip()
+            or any(not plan.characters.get(actor, "").strip() for actor in scene.cast)
+            or (scene.framing == "presenter" and "lead" not in scene.cast)
+            for scene in plan.scenes
+        )
+    ):
+        raise ProductionError(
+            "The scene plan needs clearer cast, setting or movement details. Resume to replan before rendering."
+        )
+    return plan
 
 
 def voice_headers():
@@ -508,7 +560,7 @@ def fal_narrate(text, voice_id, folder, tick):
 DELIVERY_FPS = 60
 
 
-def fal_asset(model, payload, output, kind, tick):
+def fal_asset(model, payload, output, kind, tick, *, before_interpolation=None):
     if output.exists():
         return
     if kind == "video":
@@ -520,6 +572,9 @@ def fal_asset(model, payload, output, kind, tick):
             source_url = fal_result(
                 model, payload, output.with_suffix(".receipt.json"), kind, tick
             )
+            if before_interpolation:
+                tick()
+                before_interpolation(source_url)
         url = fal_result(
             "topaz/interpolate/video",
             {
@@ -537,6 +592,10 @@ def fal_asset(model, payload, output, kind, tick):
         url = fal_result(
             model, payload, output.with_suffix(".receipt.json"), kind, tick
         )
+    download_media(url, output)
+
+
+def download_media(url, output):
     tmp = output.with_suffix(output.suffix + ".part")
     with (
         httpx.stream("GET", url, timeout=120, follow_redirects=True) as response,

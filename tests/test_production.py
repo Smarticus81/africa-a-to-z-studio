@@ -21,6 +21,7 @@ class ConversationTest(unittest.TestCase):
             os.environ,
             {
                 "OPENAI_API_KEY": "",
+                "MIDJOURNEY_MCP_URL": "https://mcp.example/mcp",
                 "FAL_KEY": "",
                 "ELEVENLABS_API_KEY": "",
                 "STUDIO_PASSWORD": "",
@@ -228,7 +229,7 @@ class ConversationTest(unittest.TestCase):
             render.work(self.store)
 
     @staticmethod
-    def cut(folder, brief, voice, short, tick):
+    def cut(folder, brief, voice, short, tick, source):
         tick("Encoding")
         name = "short" if short else "episode"
         (folder / f"{name}.mp4").write_bytes(name.encode())
@@ -291,6 +292,61 @@ class ConversationTest(unittest.TestCase):
         self.assertCountEqual(
             job["outputs"], ["short.mp4", "short.vtt", "episode.mp4", "episode.vtt"]
         )
+
+    def test_explicit_nano_banana_option_and_private_scenes(self):
+        film = self.client.post("/api/films").json()
+        path = f"/api/films/{film['id']}"
+        url = path + "/messages"
+        self.client.post(
+            url,
+            json={"text": "A story about a river.", "intent": "script", "version": 0},
+        )
+        with patch.dict(
+            os.environ,
+            {
+                "OPENAI_API_KEY": "fixture",
+                "FAL_KEY": "fixture",
+                "ELEVENLABS_API_KEY": "fixture",
+                "MIDJOURNEY_MCP_URL": "",
+            },
+        ):
+            data = {"text": "Generate", "intent": "generate", "version": 1}
+            pending = self.client.post(url, json=data).json()
+            self.assertEqual(pending["runs"], [])
+            self.assertIn("Midjourney", pending["messages"][-1]["text"])
+            job = self.client.post(
+                url, json={**data, "version": 2, "art_source": "fal"}
+            ).json()["runs"][0]
+        self.assertEqual(job["art_source"], "fal")
+        short = self.store.directory / "productions" / job["id"] / "short"
+        shot = short / "edit-0" / "shot-01"
+        shot.mkdir(parents=True)
+        providers.save_json(short / "active.json", {"edit": "edit-0", "count": 1})
+        root = "/api/productions/" + job["id"] + "/scenes/"
+        (shot / "take-1.image").write_bytes(b"unchecked")
+        for suffix in (
+            "1/take-1.image",
+            "0/art.jpg",
+            "2/art.jpg",
+            "1/art.jpg",
+            "1/segment.mp4",
+        ):
+            self.assertEqual(self.client.get(root + suffix).status_code, 404)
+        (shot / "art.jpg").write_bytes(b"accepted")
+        self.assertEqual(self.client.get(root + "1/art.jpg").content, b"accepted")
+        self.assertEqual(
+            self.client.get(path).json()["runs"][0]["scenes"][0]["status"], "passed"
+        )
+        (shot / "segment.mp4").write_bytes(b"scene")
+        self.assertEqual(self.client.get(root + "1/segment.mp4").content, b"scene")
+        self.assertEqual(
+            self.client.get(path).json()["runs"][0]["scenes"][0]["status"], "ready"
+        )
+        with patch.dict(
+            os.environ, {"STUDIO_REQUIRE_LOGIN": "1", "STUDIO_PASSWORD": "fixture"}
+        ):
+            self.assertEqual(self.client.get(root + "1/segment.mp4").status_code, 401)
+            self.assertEqual(self.client.get(root + "1/art.jpg").status_code, 401)
 
     def test_worker_rejects_changed_preview_narrator_or_script(self):
         film, job_id = self.start_preview()
@@ -460,13 +516,14 @@ class ConversationTest(unittest.TestCase):
         )
 
         # Verify the delivery lengths with real FFmpeg; smaller fixture frames are upscaled by the real delivery encoder.
-        def audio_pass(cut, brief, short, voice, progress):
+        def audio_pass(cut, brief, short, voice, progress, prepare):
             work = cut / "edit-0"
             work.mkdir()
             count, seconds = (1, 18) if short else (8, 46)
             for n in range(1, count + 1):
                 shot = work / f"shot-{n:02}"
                 shot.mkdir()
+                (shot / "art.jpg").write_bytes(b"fixture")
                 render.ffmpeg(
                     [
                         "-f",
@@ -497,7 +554,7 @@ class ConversationTest(unittest.TestCase):
                 1.0,
             )
 
-        def asset(model, payload, path, kind, tick):
+        def asset(model, payload, path, kind, tick, **kwargs):
             if path.exists():
                 return
             if kind == "image":
@@ -522,6 +579,8 @@ class ConversationTest(unittest.TestCase):
             )
 
         with (
+            patch.object(render, "preview_refs"),
+            patch.object(render, "save_references"),
             patch.object(render, "shots_with_audio", side_effect=audio_pass),
             patch.object(render, "fal_asset", side_effect=asset),
         ):

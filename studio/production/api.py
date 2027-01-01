@@ -2,6 +2,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import tempfile
 import time
@@ -30,6 +31,7 @@ class Message(BaseModel):
     text: str = Field(min_length=1, max_length=40000)
     intent: Literal["chat", "generate", "script"] = "chat"
     voice: str = Field(default="default", max_length=80)
+    art_source: Literal["midjourney", "fal"] = "midjourney"
     version: int
 
 
@@ -196,6 +198,8 @@ def register(app, store):
                     "which creates a 15–30 second animated preview only. The full 6–8 minute episode requires the producer to click "
                     "'Approve preview & make episode'. For any approval request, choose answer and direct them to this button. "
                     "Use only the listed African-accent narrators. "
+                    "The studio checks the first scene and then the remaining artwork before animation. "
+                    "The producer can open individual approved images or finished scenes in the preview card. "
                     "Select revise to change the saved script or incorporate direction, status for progress, pause or resume for a request to stop or continue production, otherwise answer. "
                     "For revise return the full revised brief. For an explicit narrator change, "
                     "return the chosen narrator ID in voice. Otherwise return null. If ambiguous, ask which narrator. "
@@ -230,13 +234,23 @@ def register(app, store):
             db.execute("BEGIN IMMEDIATE")
             if action == "generate":
                 missing = missing_services()
+                source = body.art_source if body.intent == "generate" else "midjourney"
+                if source == "fal" and "Midjourney" in missing:
+                    missing.remove("Midjourney")
                 reply = (
-                    "Your script is ready. Connect "
+                    "Open Studio connections to add Midjourney or choose Nano Banana Pro and Veo for this preview."
+                    if missing == ["Midjourney"]
+                    else "Your script is ready. Connect "
                     + ", ".join(missing)
                     + " in Railway, then choose Generate preview."
                     if missing
                     else queue.begin(
-                        db, row, brief, voice, regenerate=body.intent == "generate"
+                        db,
+                        row,
+                        brief,
+                        voice,
+                        regenerate=body.intent == "generate",
+                        source=source,
                     )
                 )
             elif action in ("pause", "resume"):
@@ -397,10 +411,23 @@ def register(app, store):
                 raise KeyError("Production not found.")
             return {"message": queue.change_run(db, row["film"], action, job)}
 
+    @app.get("/api/productions/{job}/scenes/{index}/{name}")
+    def preview_scene(job: str, index: int, name: str):
+        if not re.fullmatch("[0-9a-f]{32}", job) or name not in {
+            "art.jpg",
+            "segment.mp4",
+        }:
+            raise KeyError("Scene not found.")
+        shots = queue.preview_scenes(store.directory / "productions" / job)
+        if not 1 <= index <= len(shots):
+            raise KeyError("Scene not found.")
+        shot = shots[index - 1]
+        if not (shot / "art.jpg").is_file() or not (shot / name).is_file():
+            raise KeyError("Scene is still being checked.")
+        return FileResponse(shot / name, headers={"Cache-Control": "private, no-store"})
+
     @app.get("/api/productions/{job}/files/{name}")
     def output(job: str, name: str):
-        import re
-
         if not re.fullmatch("[0-9a-f]{32}", job) or name not in {
             "short.mp4",
             "short.vtt",

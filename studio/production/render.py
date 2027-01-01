@@ -4,9 +4,23 @@ import json
 import math
 import os
 import subprocess
+import tempfile
 import time
 from fractions import Fraction
+from pathlib import Path
+from threading import Lock, Semaphore
 
+from PIL import Image
+from pydantic import BaseModel, ConfigDict, Field
+
+from .art import (
+    digest,
+    panel_reason,
+    parallel,
+    prepare_art,
+    preview_refs,
+    save_references,
+)
 from .providers import (
     ANIMATION_STYLE,
     DELIVERY_FPS,
@@ -16,6 +30,8 @@ from .providers import (
     atomic_file,
     check_speech_access,
     check_voice_account,
+    download_media,
+    editor,
     fal_asset,
     fal_narrate,
     json_file,
@@ -88,7 +104,7 @@ def phrases(alignment, offset, speed):
     for i, char in enumerate(chars):
         phrase = "".join(chars[start : i + 1])
         if i + 1 < len(chars) and not (
-            (i - start > 38 and char.isspace()) or (i - start > 12 and char in ".!?")
+            (i - start > 30 and char.isspace()) or (i - start > 12 and char in ".!?")
         ):
             continue
         if phrase.strip():
@@ -101,6 +117,23 @@ def phrases(alignment, offset, speed):
             )
         start = i + 1
     return result
+
+
+def write_cues(vtt, cues, offset):
+    from html import escape
+
+    atomic_file(
+        vtt,
+        (
+            "WEBVTT\n\n"
+            + "\n\n".join(
+                f"{subtitle_time(a)} --> {subtitle_time(min(b, offset))}\n{escape(txt)}"
+                for a, b, txt in cues
+                if a < offset
+            )
+            + "\n"
+        ).encode(),
+    )
 
 
 def validated_cut(path, short):
@@ -154,7 +187,7 @@ def record_scene(text, voice, folder, path, progress):
     )
 
 
-def shots_with_audio(folder, brief, short, voice, progress):
+def shots_with_audio(folder, brief, short, voice, progress, prepare=None):
     feedback = None
     for attempt in range(3):
         work = folder / ("edit-" + str(attempt))
@@ -165,12 +198,26 @@ def shots_with_audio(folder, brief, short, voice, progress):
                 "Adapting the script for the " + ("preview" if short else "episode")
             )
             preview = None if short else json_file(folder.parent / "preview-plan.json")
+            if attempt:
+                preview = json_file(folder / "edit-0" / "script.json")
             plan = plan_cut(brief, short, feedback, preview).model_dump()
             plan["scenes"][0]["framing"] = "presenter"
             if preview:
                 plan["presenter"] = preview["presenter"]
+                plan["art_direction"] = preview.get("art_direction", "")
+            if attempt:
+                if len(plan["scenes"]) != len(preview["scenes"]):
+                    raise ProductionError(
+                        "The new reading changed the scene count. Revise the script length."
+                    )
+                plan["scenes"] = [
+                    {**old, "narration": new["narration"]}
+                    for old, new in zip(preview["scenes"], plan["scenes"])
+                ]
             save_json(plan_path, plan)
         plan = json_file(plan_path)
+        if prepare and short and not attempt:
+            prepare(work, plan)
         times = []
         for n, scene in enumerate(plan["scenes"], 1):
             path = work / f"shot-{n:02}"
@@ -191,8 +238,20 @@ def shots_with_audio(folder, brief, short, voice, progress):
         lower, upper = (16, 29) if short else (365, 474)
         speed = sum(times) / min(upper, max(lower, sum(times)))
         if 0.85 <= speed <= 1.16 and max(times) / speed <= 55:
+            if prepare:
+                if short and attempt:
+                    for n in range(1, len(times) + 1):
+                        still = f"shot-{n:02}/art.jpg"
+                        atomic_file(
+                            work / still, (folder / "edit-0" / still).read_bytes()
+                        )
+                    save_json(
+                        folder / "active.json", {"edit": work.name, "count": len(times)}
+                    )
+                if not short:
+                    prepare(work, plan)
             return work, plan, times, speed
-        feedback = f"The last script ran {sum(times):.0f} seconds. Aim for {target} seconds. Scale spoken word count by {1 / ratio:.2f}. Limit each scene to at most 45 seconds."
+        feedback = f"The last script ran {sum(times):.0f} seconds. Aim for {target} seconds. Scale spoken word count by {1 / ratio:.2f}. Limit each scene to at most 45 seconds. Rewrite narration only. Preserve exactly {len(times)} scenes, their order, subjects and action."
     raise ProductionError(
         "Three readings missed the requested runtime. Edit the script length and start a new cut."
     )
@@ -210,7 +269,86 @@ def continuation_frame(clip):
     return frame
 
 
-def assemble(folder, brief, voice, short, tick):
+class MotionReview(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    consistent_people: bool
+    consistent_setting_and_style: bool
+    single_frame_no_artifacts: bool
+    reason: str = Field(max_length=320)
+
+
+def check_motion(url, clip, still, seconds, check):
+    """Sample the actual animated frames before paying for interpolation."""
+    review = clip.with_suffix(".review.json")
+    key = digest(still.read_bytes() + clip.with_suffix(".receipt.json").read_bytes())
+    if review.exists():
+        result = json_file(review)
+        if key != result["key"]:
+            raise ProductionError(
+                "A clip changed after its visual check. Generate a fresh preview."
+            )
+        reason = result["reason"]
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = Path(tmp) / "source.mp4"
+            download_media(url, raw)
+            images = [media_uri(still, "image/jpeg")]
+            reason = ""
+            for fraction in (0.35, 0.87):
+                check()
+                frame = Path(tmp) / f"sample-{fraction}.jpg"
+                ffmpeg(
+                    [
+                        "-ss",
+                        f"{seconds * fraction:.3f}",
+                        "-i",
+                        raw,
+                        "-frames:v",
+                        "1",
+                        "-vf",
+                        "scale=-2:720",
+                        "-q:v",
+                        "2",
+                        frame,
+                    ]
+                )
+                if not frame.exists():
+                    raise ProductionError(
+                        "The provider clip ended before the animation check."
+                    )
+                with Image.open(frame) as image:
+                    reason = panel_reason(image)
+                if reason:
+                    break
+                images.append(media_uri(frame, "image/jpeg"))
+            if not reason:
+                check()
+                verdict = editor(
+                    "The first image is a checked starting frame. The remaining images are samples of ONE continuous animated shot. "
+                    "Compare the samples to the first. Reject panel layouts, newly appearing figures, face or clothing swaps, "
+                    "broken anatomy, altered architecture, abrupt style changes, text or glitches. Allow natural motion, "
+                    "changing expressions, camera movement and action that changes a prop. Give a concise reason for any failure.",
+                    {"task": "animation continuity"},
+                    MotionReview,
+                    images=images,
+                )
+                if not (
+                    verdict.consistent_people
+                    and verdict.consistent_setting_and_style
+                    and verdict.single_frame_no_artifacts
+                ):
+                    reason = (
+                        verdict.reason.strip()
+                        or "The movement changed the approved design."
+                    )
+        save_json(review, {"key": key, "reason": reason})
+    if reason:
+        raise ProductionError(
+            f"Animation check stopped scene {int(clip.parent.name.split('-')[-1])} before interpolation. {reason} Generate a new preview with revised direction."
+        )
+
+
+def assemble(folder, brief, voice, short, tick, source="midjourney"):
     label = "short" if short else "episode"
     final = folder / f"{label}.mp4"
     if final.exists():
@@ -221,59 +359,30 @@ def assemble(folder, brief, voice, short, tick):
     def update(msg):
         tick(("Preview" if short else "Episode") + " · " + msg)
 
-    work, plan, times, speed = shots_with_audio(cut, brief, short, voice, update)
+    def prepare(work, plan):
+        prepare_art(work, plan, short, source, update, lambda: tick(None))
+
+    if not short:
+        preview_refs(folder, source)
+    work, plan, times, speed = shots_with_audio(
+        cut, brief, short, voice, update, prepare
+    )
     if short:
         save_json(folder / "preview-plan.json", plan)
+        save_references(folder, plan, source)
     w, h = (1080, 1920) if short else (1920, 1080)
-    ratio = "9:16" if short else "16:9"
-    master = folder / "presenter.jpg"
-    still_model = os.getenv("STUDIO_IMAGE_MODEL", "fal-ai/flux-2-pro")
-    scene_model = os.getenv("STUDIO_SCENE_MODEL", "fal-ai/nano-banana-pro/edit")
     avatar_model = os.getenv("STUDIO_SYNC_MODEL", "fal-ai/kling-video/ai-avatar/v2/pro")
-    motion_model = os.getenv(
-        "STUDIO_MOTION_MODEL", "fal-ai/kling-video/v3/pro/image-to-video"
-    )
-    silent_tick = lambda: tick(None)
-    update("Designing the presenter")
-    fal_asset(
-        still_model,
-        {
-            "prompt": ANIMATION_STYLE
-            + "Single original African adult presenter, expressive eyes, visible lips, frontal medium portrait. "
-            + plan["presenter"],
-            "image_size": "portrait_4_3",
-            "output_format": "jpeg",
-        },
-        master,
-        "image",
-        silent_tick,
-    )
-    segments = []
-    cues = []
-    offset = 0.0
-    for n, scene in enumerate(plan["scenes"], 1):
+    motion_model = os.getenv("STUDIO_MOTION_MODEL", "fal-ai/veo3.1/image-to-video")
+    encoding = Semaphore(1)
+    progress_lock = Lock()
+    completed = 0
+
+    def animate(n, silent_tick):
+        nonlocal completed
+        scene = plan["scenes"][n - 1]
         path = work / f"shot-{n:02}"
-        update(f"Animating scene {n} of {len(times)}")
         still = path / "art.jpg"
         presenter = scene["framing"] == "presenter"
-        direction = (
-            "Show the same single adult presenter in the reference, face toward camera, mouth unobstructed. "
-            if presenter
-            else "Cutaway of the setting or action in this story. No speaking faces. Use the reference for visual continuity. "
-        )
-        fal_asset(
-            scene_model,
-            {
-                "prompt": ANIMATION_STYLE + direction + scene["visual"],
-                "image_urls": [media_uri(master, "image/jpeg")],
-                "aspect_ratio": ratio,
-                "output_format": "jpeg",
-                "resolution": "2K",
-            },
-            still,
-            "image",
-            silent_tick,
-        )
         audio = path / "paced.mp3"
         if not audio.exists():
             temp = path / "pace.part.mp3"
@@ -291,7 +400,9 @@ def assemble(folder, brief, voice, short, tick):
             temp.replace(audio)
         length = math.ceil(duration(audio) * DELIVERY_FPS) / DELIVERY_FPS
         segment = path / "segment.mp4"
+        local_cues = phrases(json_file(path / "timing.json"), 0, speed)
         if not segment.exists():
+            silent_tick()
             if presenter:
                 video = path / "performance.mp4"
                 fal_asset(
@@ -300,15 +411,19 @@ def assemble(folder, brief, voice, short, tick):
                         "image_url": media_uri(still, "image/jpeg"),
                         "audio_url": media_uri(audio, "audio/mpeg"),
                         "prompt": (
-                            "Expressive 3D character animation. Exactly match lip shapes, jaw, pauses and breath to the supplied audio. "
-                            "Keep the mouth in clear view. Animate brows, eye focus, rhythmic hand gestures and body weight shifts "
-                            "on spoken beats. Fluid follow-through and gentle camera movement. Keep the same character design. "
-                            + scene["visual"][:240]
+                            "One continuous painted shot, no cuts, panels or new figures. Preserve brushwork, face and lighting. "
+                            "Shape lips, cheeks and jaw precisely to the supplied voice. Hold a thoughtful eyeline, blink at a "
+                            "change of thought, let the eyes lead the head and settle after a single purposeful gesture. "
+                            "Keep lips unobstructed. Avoid mechanical nodding, idle swaying or constant waving. "
+                            + scene.get("motion", "")[:500]
                         ),
                     },
                     video,
                     "video",
                     silent_tick,
+                    before_interpolation=lambda url: check_motion(
+                        url, video, still, length, silent_tick
+                    ),
                 )
                 if abs(duration(video) - length) > 0.25:
                     raise ProductionError(
@@ -318,37 +433,42 @@ def assemble(folder, brief, voice, short, tick):
             else:
                 # Generate enough camera coverage for the full line, without repeating or freezing a shot.
                 clips = []
-                clip_count = math.ceil(length / 8)
-                clip_seconds = max(3, math.ceil(length / clip_count))
+                # The encoder has a short end hold for sub-frame and audio padding.
+                # Do not buy a second eight-second generation for an audio tail.
+                clip_count = max(1, math.ceil((length - 0.12) / 8))
+
                 for k in range(clip_count):
                     clip = path / f"motion-{k}.mp4"
-                    motion = [
-                        "Track the main action through layers of foreground and background",
-                        "Push into a close detail as the action develops",
-                        "Follow the result in a sweeping side view",
-                        "Crane over the action to reveal the surroundings",
-                        "Arc around the subject as the scene changes",
-                        "Pull back to reveal the outcome",
-                    ][(n // 2 - 1 + k) % 6]
+                    motion = (
+                        scene.get("motion")
+                        or "Follow the main action with one measured tracking move"
+                    )
                     start = continuation_frame(path / clips[-1]) if k else still
                     if k:
                         motion = "Continue the action from this exact pose. " + motion
                     fal_asset(
                         motion_model,
                         {
-                            "start_image_url": media_uri(start, "image/jpeg"),
-                            "duration": str(clip_seconds),
+                            "image_url": media_uri(start, "image/jpeg"),
+                            "duration": "8s",
+                            "aspect_ratio": "9:16" if short else "16:9",
+                            "resolution": "1080p",
                             "prompt": ANIMATION_STYLE
                             + motion
-                            + ". Continuous purposeful movement from the first frame, expressive timing, "
-                            "anticipation, weight, follow-through and moving scenery. No speaking faces. "
-                            + scene["visual"][:1500],
-                            "negative_prompt": "live action, static frames, motionless illustration, slideshow, repeated loops, face distortion, flicker, text",
+                            + f". Land the key action within {min(7, max(1, length - k * 8 - 0.5)):.1f} seconds. "
+                            "Preserve all face shapes, clothing, props, spatial relationships and colors from the supplied frame. "
+                            "Continuous purposeful movement from the first frame, expressive timing, "
+                            "anticipation, weight and follow-through. Preserve the painted surfaces and lighting. "
+                            "One uninterrupted shot, no cuts or speaking faces.",
+                            "negative_prompt": "panels, split screen, collage, cuts, morphing, live action, static frames, motionless illustration, slideshow, repeated loops, face distortion, flicker, text",
                             "generate_audio": False,
                         },
                         clip,
                         "video",
                         silent_tick,
+                        before_interpolation=lambda url, clip=clip, k=k: check_motion(
+                            url, clip, still, min(8, length - 8 * k), silent_tick
+                        ),
                     )
                     clips.append(clip.name)
                 (path / "coverage.txt").write_text(
@@ -364,43 +484,49 @@ def assemble(folder, brief, voice, short, tick):
                         "The animation provider returned a lower frame rate than requested. Check the interpolation job."
                     )
             transform = f"fps={DELIVERY_FPS},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,tpad=stop_mode=clone:stop_duration=0.25"
-            tmp = path / "segment.part.mp4"
-            ffmpeg(
-                [
-                    *picture,
-                    "-i",
-                    audio,
-                    "-map",
-                    "0:v:0",
-                    "-map",
-                    "1:a:0",
-                    "-vf",
-                    transform,
-                    "-af",
-                    "apad",
-                    "-t",
-                    f"{length:.8f}",
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "fast",
-                    "-crf",
-                    "18",
-                    "-threads",
-                    "2",
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-c:a",
-                    "aac",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "48000",
-                    "-b:a",
-                    "192k",
-                    tmp,
-                ]
-            )
+            if short:
+                captions = path / "captions.vtt"
+                write_cues(captions, local_cues, length)
+                transform += f",subtitles=filename='{captions}':force_style='Fontname=DejaVu Sans,Fontsize=11,Outline=1,MarginV=24,Alignment=2'"
+            with encoding:
+                silent_tick()
+                tmp = path / "segment.part.mp4"
+                ffmpeg(
+                    [
+                        *picture,
+                        "-i",
+                        audio,
+                        "-map",
+                        "0:v:0",
+                        "-map",
+                        "1:a:0",
+                        "-vf",
+                        transform,
+                        "-af",
+                        "apad",
+                        "-t",
+                        f"{length:.8f}",
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "18",
+                        "-threads",
+                        "2",
+                        "-pix_fmt",
+                        "yuv420p",
+                        "-c:a",
+                        "aac",
+                        "-ac",
+                        "2",
+                        "-ar",
+                        "48000",
+                        "-b:a",
+                        "192k",
+                        tmp,
+                    ]
+                )
             picture_stream = next(
                 s for s in probe(tmp)["streams"] if s["codec_type"] == "video"
             )
@@ -409,43 +535,31 @@ def assemble(folder, brief, voice, short, tick):
                     "A generated scene ended before the narration. Review the scene before retrying."
                 )
             tmp.replace(segment)
+        with progress_lock:
+            completed += 1
+            update(f"Animating · {completed} of {len(times)} scenes ready")
+        return segment, length, local_cues
+
+    update(f"Animating {len(times)} checked scenes")
+    results = parallel(range(1, len(times) + 1), animate, lambda: tick(None))
+    segments = []
+    cues = []
+    offset = 0.0
+    for segment, length, local_cues in results:
         segments.append(f"file '{segment.relative_to(cut)}'\nduration {length:.9f}\n")
-        cues.extend(phrases(json_file(path / "timing.json"), offset, speed))
+        cues.extend(
+            (start + offset, min(end, length) + offset, text)
+            for start, end, text in local_cues
+            if start < length
+        )
         offset += length
     update("Finishing picture, sound and captions")
     vtt = folder / f"{label}.vtt"
-    from html import escape
-
-    atomic_file(
-        vtt,
-        (
-            "WEBVTT\n\n"
-            + "\n\n".join(
-                f"{subtitle_time(a)} --> {subtitle_time(min(b, offset))}\n{escape(txt)}"
-                for a, b, txt in cues
-                if a < offset
-            )
-            + "\n"
-        ).encode(),
-    )
+    write_cues(vtt, cues, offset)
     listing = cut / "timeline.txt"
     listing.write_text("".join(segments))
     tmp = folder / f"{label}.part.mp4"
-    # Social players frequently strip caption tracks. Burn the short's captions into its vertical safe area.
-    video_args = ["-c:v", "copy"]
-    if short:
-        video_args = [
-            "-vf",
-            f"subtitles=filename='{vtt}':force_style='Fontname=DejaVu Sans,Fontsize=15,Outline=1,MarginV=36,Alignment=2'",
-            "-c:v",
-            "libx264",
-            "-crf",
-            "18",
-            "-threads",
-            "2",
-            "-preset",
-            "fast",
-        ]
+    # Captions are already in each short scene. Remux the picture without another encode.
     ffmpeg(
         [
             "-f",
@@ -462,7 +576,8 @@ def assemble(folder, brief, voice, short, tick):
             "0:a",
             "-map",
             "1:0",
-            *video_args,
+            "-c:v",
+            "copy",
             "-c:a",
             "aac",
             "-ar",
@@ -504,7 +619,7 @@ def archive(folder, job, short):
 
 
 def work(store):
-    """Single Railway replica with one sequential paid-media worker."""
+    """Run one production at a time, with bounded concurrency inside a cut."""
     init(store)
     with (store.directory / "production.lock").open("a+b") as lock:
         try:
@@ -596,7 +711,17 @@ def run_jobs(store):
                     "The approved preview or its artwork has changed. Generate a fresh preview."
                 )
             tick(None)
-            assemble(folder, row["brief"], selected, short, tick)
+            with store.connect() as db:
+                artwork = db.execute(
+                    "SELECT source FROM art_jobs WHERE job=?", (row["id"],)
+                ).fetchone()
+            if not artwork:
+                raise ProductionError(
+                    "This production predates visual checks. Generate a new preview."
+                )
+            assemble(
+                folder, row["brief"], selected, short, tick, source=artwork["source"]
+            )
             tick("Saving the preview" if short else "Saving the episode")
             archive(folder, row["id"], short)
             digest = preview_digest(folder) if short else None

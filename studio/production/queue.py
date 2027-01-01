@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 import uuid
 
@@ -53,6 +54,9 @@ def init(store):
         CREATE TABLE IF NOT EXISTS production_reviews (
             job TEXT PRIMARY KEY REFERENCES productions(id), provider_id TEXT NOT NULL,
             preview_sha256 TEXT, approved_at REAL);
+        CREATE TABLE IF NOT EXISTS art_jobs (
+            job TEXT PRIMARY KEY REFERENCES productions(id), source TEXT NOT NULL
+            CHECK (source IN ('midjourney','fal')));
         """)
         # Old jobs used an unreviewed voice and automatically rendered both
         # cuts. Retain their downloads but never pick up that work on restart.
@@ -76,20 +80,56 @@ def conversation(db, film):
     return dict(row)
 
 
+def preview_scenes(folder):
+    manifest = folder / "short" / "active.json"
+    if not manifest.is_file():
+        # Earlier finished previews have an edit plan and no QA manifest.
+        # Only show shots from the edit that matches the delivered preview.
+        history = folder / "preview-plan.json"
+        if history.is_file() and (folder / "short.mp4").is_file():
+            plan = history.read_bytes()
+            for n in range(3):
+                work = folder / "short" / f"edit-{n}"
+                script = work / "script.json"
+                if script.is_file() and script.read_bytes() == plan:
+                    return [
+                        work / f"shot-{i:02}"
+                        for i in range(1, 1 + min(4, len(json.loads(plan)["scenes"])))
+                    ]
+        return []
+    active = json.loads(manifest.read_text())
+    if not re.fullmatch(r"edit-[012]", active["edit"]) or not 1 <= active["count"] <= 4:
+        return []
+    work = manifest.parent / active["edit"]
+    return [work / f"shot-{index:02}" for index in range(1, active["count"] + 1)]
+
+
 def state(store, film):
     with store.connect() as db:
         row = conversation(db, film)
         row["messages"] = json.loads(row["messages"])
         runs = db.execute(
             "SELECT p.id,p.state,p.step,p.error,p.voice,r.preview_sha256,r.approved_at,"
-            "(p.brief=f.brief AND p.voice=f.voice) AS current "
+            "a.source AS art_source, (p.brief=f.brief AND p.voice=f.voice) AS current "
             "FROM productions p JOIN films f ON f.id=p.film LEFT JOIN production_reviews r ON r.job=p.id "
+            "LEFT JOIN art_jobs a ON a.job=p.id "
             "WHERE p.film=? ORDER BY p.created DESC",
             (film,),
         )
         row["runs"] = [dict(r) for r in runs]
         for run in row["runs"]:
             path = store.directory / "productions" / run["id"]
+            run["scenes"] = [
+                {
+                    "index": n,
+                    "status": "checking"
+                    if not (shot / "art.jpg").is_file()
+                    else "ready"
+                    if (shot / "segment.mp4").is_file()
+                    else "passed",
+                }
+                for n, shot in enumerate(preview_scenes(path), 1)
+            ]
             run["outputs"] = [
                 f
                 for f in ("short.mp4", "short.vtt", "episode.mp4", "episode.vtt")
@@ -113,7 +153,7 @@ def log_turn(db, row, user, reply, brief, voice):
         )
 
 
-def begin(db, row, brief, voice, *, regenerate=False):
+def begin(db, row, brief, voice, *, regenerate=False, source="midjourney"):
     if not brief.strip():
         raise ProductionError("Paste the script first so I have a story to produce.")
     active = db.execute(
@@ -153,7 +193,9 @@ def begin(db, row, brief, voice, *, regenerate=False):
         "INSERT INTO production_reviews(job,provider_id) VALUES (?,?)",
         (job, provider_id),
     )
-    return "I’m animating the vertical preview. I’ll wait for you to approve the voice, movement and lip-sync before making the full episode."
+    db.execute("INSERT INTO art_jobs VALUES (?,?)", (job, source))
+    service = "Midjourney" if source == "midjourney" else "Nano Banana Pro"
+    return f"I’ll check Scene 1 from {service} first. You can open each scene as it passes. Once the artwork passes, I’ll animate action with Veo and sync the speaking shots to your narrator. I’ll wait for your approval before making the episode."
 
 
 def resolve_voice(db, choice):
@@ -199,6 +241,10 @@ def approve(store, job, digest):
         if row["state"] != "awaiting_approval":
             raise ProductionError(
                 "Only a preview awaiting approval can start an episode."
+            )
+        if not db.execute("SELECT 1 FROM art_jobs WHERE job=?", (job,)).fetchone():
+            raise ProductionError(
+                "This preview predates the artwork checks. Generate a new preview before approving."
             )
         film = conversation(db, row["film"])
         if film["brief"] != row["brief"] or film["voice"] != row["voice"]:

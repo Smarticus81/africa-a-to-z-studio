@@ -1,6 +1,6 @@
 # Africa A to Z Studio
 
-1. Paste a script in chat, choose an African narrator, and select **Generate preview**. The studio makes a 15–30 second vertical animation for Shorts or Reels and stops.
+1. Paste a script in chat, choose an African narrator, and select **Generate preview**. The studio checks the first painting, then the remaining artwork. Open any passing image under **Preview scenes**. Each card changes to **Play scene** when its animation is ready. The studio finishes the 15–30 second vertical preview and stops.
 2. Watch the preview with sound. Check the accent, movement and lip sync. For another take, revise the script in chat or change the narrator and select **Generate new preview**.
 3. Choose **Approve preview & make episode** to start the 6–8 minute landscape episode. Only this button approves a preview. Both cuts are downloadable MP4s with captions. The studio does not publish to social accounts.
 
@@ -14,24 +14,46 @@ If ElevenLabs explicitly declines a built-in voice on plan grounds, the studio r
 
 For **Add a voice clone**, upload clean speech, confirm the speaker’s permission and confirm their distinct African accent. ElevenLabs receives the sample and keeps the clone in your account. The Railway volume does not retain the original recording. Complete any verification ElevenLabs requires. Confirm the accent of earlier clones in the same dialog before using them again. The producer judges accent by ear.
 
-Chat and script adaptation use the OpenAI API. The worker synthesizes each scene with ElevenLabs character timestamps, measures the delivered speech, and revises length or adjusts pace within a bounded range. It uses a common FLUX.2 Pro character reference, Nano Banana Pro scene imagery, Kling Avatar v2 Pro audio-driven performances and Kling v3 Pro cutaways. The same paced recording drives each presenter’s lip sync and the final audio. The full episode reuses the preview’s narrator, character reference and creative direction. Topaz Aion interpolates each shot to 60 fps at its original speed before editing. No generated music or incidental model audio is mixed into the episode. FFmpeg assembles 1920×1080 and 1080×1920 H.264/AAC masters at 60 fps. It embeds subtitles, burns captions into the vertical cut, checks dimensions, frame rate, runtime and audio alignment, and decodes each completed export. Cultural and factual content still needs producer review before publication.
+### How the artwork stays consistent
+
+The editor writes separate instructions for a single still and the movement that follows. It assigns stable IDs to the cast and locations, records clothing and physical features, and defines the palette, lighting and layout. The first shot establishes the lead. Midjourney supplies the opening painting and new settings without a returning character. Nano Banana Pro uses the checked first appearances of returning people and places as reference images for subsequent compositions. The episode reuses the preview’s saved designs and reference images.
+
+The first image has to pass before any other preview artwork starts. Local checks inspect resolution, aspect ratio, blank images and full-width or full-height seams. An OpenAI vision review checks composition, hands, faces, visibility of the mouth, room for captions, style and continuity. The studio gives a rejected still one corrective attempt and pauses on a second failure. A resume reuses the saved decisions. A new take uses new credits. No preview narration or animation starts until every still passes. Earlier previews remain viewable and need a new checked take before episode approval.
+
+### What gets animated
+
+ElevenLabs provides timed narration. The worker measures the speech, revises length if needed and adjusts pace within a bounded range. The same recording drives Kling Avatar v2 Pro lip sync and the final audio. Veo 3.1 animates action shots at 1080p using the checked image, with model audio off. Longer actions continue from the preceding final pose. The worker checks two frames of each source clip against its starting image for character changes and visual defects before requesting Topaz Aion interpolation. Automated checks sample the result and can miss problems. Review the complete preview with sound.
+
+Up to four independent scenes run concurrently. A shot that needs an earlier character or setting waits for its approved reference. Each scene has separate request receipts and is assembled in script order. FFmpeg encodes captions and picture together for vertical scenes, then joins the video without another picture encode. It checks dimensions, frame rate, runtime and audio alignment, and decodes each 60 fps H.264/AAC export. The vertical master is 1080×1920 and the landscape master is 1920×1080. The studio adds no music.
 
 Plans, remote job receipts, completed scenes, and films persist on the Railway volume. Resuming a paused production reuses completed stages and known fal requests. If a submission is interrupted before a receipt is returned, the job pauses for investigation instead of silently resubmitting that scene. A repeated request to generate while a film is active reuses the active production. Starting a fresh production after completion incurs new provider charges. Each on-camera second and each cutaway can incur separate charges. Topaz interpolation adds a billed fal request per clip. The preview and the full episode are billed separately when started. Stop or limit spend in the provider dashboards. Final outputs are copied to the configured private Railway bucket.
 
 ## Railway setup
 
-Deploy the repository as a Dockerfile service with **one replica** and a persistent volume mounted at `/data`. Railway exposes the service on `PORT` and checks `/api/health`. Set these four service variables, then apply changes:
+Deploy the repository as a Dockerfile service with **one replica** and a persistent volume mounted at `/data`. Railway exposes the service on `PORT` and checks `/api/health`. Add the following service variables and apply the changes.
 
 | Variable | What to enter |
 | --- | --- |
 | STUDIO_PASSWORD | A long, unique password for the shared producer workspace |
 | OPENAI_API_KEY | An OpenAI project key with access to the configured editorial model |
 | ELEVENLABS_API_KEY | An ElevenLabs key with Text to Speech access. Enable Voices read and write for cloning |
-| FAL_KEY | A fal.ai key with credits for images, video generation and Topaz interpolation |
+| FAL_KEY | A fal.ai key with credits for Nano Banana Pro, Veo 3.1, Kling and Topaz |
+| MIDJOURNEY_MCP_URL | HTTPS Streamable HTTP endpoint of a trusted Midjourney MCP service |
+| MIDJOURNEY_MCP_TOKEN | Bearer token, only if required by the MCP service |
 
 The production API stays locked until a password is set. This deployment is one shared producer workspace. People given its password can access its films and use its configured provider accounts.
 
-Optional settings: `STUDIO_EDITOR_MODEL` defaults to `gpt-6.3-astra`. `STUDIO_SPEECH_MODEL` defaults to `eleven_v4`. The old default and warm voice ID overrides are ignored so only the curated voices and confirmed clones are used. `STUDIO_IMAGE_MODEL`, `STUDIO_SCENE_MODEL`, `STUDIO_SYNC_MODEL` and `STUDIO_MOTION_MODEL` accept schema-compatible fal endpoint IDs. The service stores files under `STUDIO_DATA` (default in Docker: `/data/studio`). Private bucket archival uses `STUDIO_S3_ENDPOINT`, `STUDIO_S3_BUCKET`, `STUDIO_S3_REGION`, `STUDIO_S3_ACCESS_KEY_ID` and `STUDIO_S3_SECRET_ACCESS_KEY` as Railway bucket variable references.
+### Midjourney connection
+
+Use a server authorized for your account and artwork. It receives art direction and may receive reference images. Check the server’s privacy settings before using unpublished material. Put credentials in Railway only. An empty endpoint leaves Midjourney disconnected. If only Midjourney is missing, **Generate preview** opens **Studio connections**. Choose **Generate with Nano Banana + Veo** to explicitly use Nano Banana Pro for all images in this production. A failed Midjourney request never switches providers automatically.
+
+The MCP client discovers `midjourney_imagine`, `imagine` or `generate_image`. Set `MIDJOURNEY_MCP_TOOL` for a different creation tool. The tool must accept `prompt` and may use `aspect_ratio` or `aspectRatio`. It must return one usable image as MCP image content, base64, an HTTPS URL, an image list or a task ID. A contact sheet fails review. For asynchronous jobs, set `MIDJOURNEY_MCP_STATUS_TOOL` to the read-only status tool (default `get_task`) accepting `task_id`, `job_id`, `taskId` or `id`. Downloads allow only the configured MCP hostname, `cdn.midjourney.com`, `images.midjourney.com` and any trusted hosts explicitly listed in `MIDJOURNEY_IMAGE_HOSTS` (comma-separated). Media downloads do not receive the MCP bearer token.
+
+### Optional settings
+
+`STUDIO_SCENE_CONCURRENCY` defaults to 4. Lower it to 1–3 if your account has tighter request limits. `STUDIO_EDITOR_MODEL` defaults to `gpt-6.3-astra`. `STUDIO_VISION_MODEL` defaults to the editor model and must support high-detail image input with JSON responses. `STUDIO_SPEECH_MODEL` defaults to `eleven_v4`. `STUDIO_IMAGE_MODEL`, `STUDIO_SCENE_MODEL`, `STUDIO_SYNC_MODEL` and `STUDIO_MOTION_MODEL` accept schema-compatible fal endpoints for Nano Banana Pro, its edit endpoint, Kling Avatar and Veo image-to-video respectively. Provider calls, including image reviews and corrections, can consume credits.
+
+The service stores files under `STUDIO_DATA` (default in Docker: `/data/studio`). Private bucket archival uses `STUDIO_S3_ENDPOINT`, `STUDIO_S3_BUCKET`, `STUDIO_S3_REGION`, `STUDIO_S3_ACCESS_KEY_ID` and `STUDIO_S3_SECRET_ACCESS_KEY` as Railway bucket variable references.
 
 ## Develop
 

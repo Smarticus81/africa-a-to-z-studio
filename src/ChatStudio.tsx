@@ -36,6 +36,8 @@ type Run = {
   current: number;
   preview_sha256: string | null;
   approved_at: number | null;
+  art_source: "midjourney" | "fal" | null;
+  scenes: { index: number; status: "checking" | "passed" | "ready" }[];
 };
 type FilmState = {
   id: string;
@@ -106,6 +108,93 @@ function Output({ run, name }: { run: Run; name: string }) {
         </a>
       </div>
     </article>
+  );
+}
+
+function SceneStrip({ run }: { run: Run }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [open, setOpen] = useState<number | null>(null);
+  const scene = run.scenes.find((item) => item.index === open);
+  const root = (n: number) =>
+    "/api/productions/" + run.id + "/scenes/" + n + "/";
+  if (!run.scenes.length) return null;
+  return (
+    <section className="cz-scenes">
+      <strong>Preview scenes</strong>
+      <span>
+        {run.art_source === "midjourney"
+          ? "Midjourney + Nano Banana"
+          : run.art_source === "fal"
+            ? "Nano Banana Pro"
+            : "Earlier cut"}
+      </span>
+      <div className="cz-frames">
+        {run.scenes.map(({ index, status }) => (
+          <button
+            type="button"
+            key={index}
+            disabled={status === "checking"}
+            onClick={() => {
+              setOpen(index);
+              dialog.current?.showModal();
+            }}
+          >
+            {status === "checking" ? (
+              <span>
+                <Loader2 size={18} className="cz-spin" />
+              </span>
+            ) : (
+              <img src={root(index) + "art.jpg"} loading="lazy" alt="" />
+            )}
+            <strong>Scene {index}</strong>
+            <small>
+              {status === "checking"
+                ? run.state === "working"
+                  ? "Checking"
+                  : "On hold"
+                : status === "ready"
+                  ? "Play scene"
+                  : "View still"}
+            </small>
+          </button>
+        ))}
+      </div>
+      <dialog
+        className="cz-scene"
+        ref={dialog}
+        onClose={() => setOpen(null)}
+        aria-label={"Preview scene " + open}
+      >
+        {scene && (
+          <>
+            <header>
+              <strong>Scene {scene.index}</strong>
+              <button
+                type="button"
+                aria-label="Close scene"
+                onClick={() => dialog.current?.close()}
+              >
+                <X size={19} />
+              </button>
+            </header>
+            {scene.status === "ready" ? (
+              <video
+                controls
+                playsInline
+                preload="metadata"
+                poster={root(scene.index) + "art.jpg"}
+                src={root(scene.index) + "segment.mp4"}
+              />
+            ) : (
+              <img
+                alt={"Artwork for scene " + scene.index}
+                src={root(scene.index) + "art.jpg"}
+              />
+            )}
+          </>
+        )}
+      </dialog>
+    </section>
   );
 }
 
@@ -206,6 +295,7 @@ export function ChatStudio() {
   async function send(
     message: string,
     intent: "chat" | "script" | "generate" = "chat",
+    art_source: "midjourney" | "fal" = "midjourney",
   ) {
     if (!message.trim()) return;
     await task(async () => {
@@ -219,7 +309,7 @@ export function ChatStudio() {
       const next = await request<FilmState>(
         "films/" + selected.id + "/messages",
         "POST",
-        { text: message, voice, intent, version: selected.version },
+        { text: message, voice, intent, art_source, version: selected.version },
       );
       setFilm(next);
       setVoice(next.voice);
@@ -456,10 +546,15 @@ export function ChatStudio() {
                           {catalog.voices.find((v) => v.id === r.voice)?.name} ·
                           60 fps
                         </strong>
-                        {r.current &&
-                        voice === r.voice &&
-                        r.preview_sha256 &&
-                        r.outputs.includes("short.mp4") ? (
+                        {!r.art_source ? (
+                          <p>
+                            This preview predates the artwork checks. Generate a
+                            new preview to check each scene before animation.
+                          </p>
+                        ) : r.current &&
+                          voice === r.voice &&
+                          r.preview_sha256 &&
+                          r.outputs.includes("short.mp4") ? (
                           <>
                             <p>
                               Listen for a distinct African accent and check the
@@ -511,6 +606,7 @@ export function ChatStudio() {
                           <Output key={n} run={r} name={n} />
                         ))}
                     </div>
+                    <SceneStrip run={r} />
                     {(r.state === "working" || r.state === "queued") && (
                       <button
                         className="cz-light"
@@ -567,10 +663,13 @@ export function ChatStudio() {
               <button
                 disabled={busy || active}
                 onClick={() =>
-                  send(
-                    "Generate an animated preview for my review.",
-                    "generate",
-                  )
+                  catalog.missing.length === 1 &&
+                  catalog.missing[0] === "Midjourney"
+                    ? setModal("setup")
+                    : send(
+                        "Generate an animated preview for my review.",
+                        "generate",
+                      )
                 }
               >
                 <Clapperboard size={14} />
@@ -701,6 +800,7 @@ export function ChatStudio() {
                   ["story editor", "OPENAI_API_KEY"],
                   ["voice studio", "ELEVENLABS_API_KEY"],
                   ["video renderer", "FAL_KEY"],
+                  ["Midjourney", "MIDJOURNEY_MCP_URL"],
                 ].map(([service, key]) => (
                   <div className="cz-provider" key={key}>
                     <span>
@@ -714,6 +814,35 @@ export function ChatStudio() {
                     </small>
                   </div>
                 ))}
+                <p>
+                  Use your trusted Midjourney MCP server’s HTTPS address. If it
+                  requires a bearer token, add <code>MIDJOURNEY_MCP_TOKEN</code>{" "}
+                  in Railway.
+                </p>
+                {catalog.missing.length === 1 &&
+                  catalog.missing[0] === "Midjourney" &&
+                  film?.brief && (
+                    <>
+                      <p>
+                        Midjourney is disconnected. You can use Nano Banana Pro
+                        for all artwork and Veo for action scenes. The same
+                        visual checks apply. This uses fal credits.
+                      </p>
+                      <button
+                        className="cz-light"
+                        disabled={busy || active}
+                        onClick={() =>
+                          send(
+                            "Use Nano Banana Pro for all artwork and Veo for action scenes. Generate a preview.",
+                            "generate",
+                            "fal",
+                          )
+                        }
+                      >
+                        Generate with Nano Banana + Veo
+                      </button>
+                    </>
+                  )}
               </>
             ) : modal === "script" ? (
               <>

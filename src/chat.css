@@ -386,6 +386,86 @@
 .cz-runhead > svg {
   width: 17px;
 }
+.cz-scenes {
+  grid-column: 1/-1;
+  border-top: 1px solid var(--line);
+  margin-top: 14px;
+  padding: 14px 0 4px;
+  font-size: 13px;
+}
+.cz-scenes > span {
+  float: right;
+  color: #53685e;
+  font-size: 12px;
+}
+.cz-frames {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+.cz-frames button {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+  justify-items: center;
+  padding: 0;
+  color: var(--ink);
+}
+.cz-frames button:disabled {
+  cursor: default;
+  color: #64766a;
+}
+.cz-frames img,
+.cz-frames button > span {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: clamp(96px, 15vh, 148px);
+  object-fit: contain;
+  background: #edece1;
+  border-radius: 6px;
+  margin-bottom: 4px;
+}
+.cz-frames button:hover img {
+  outline: 2px solid #688673;
+}
+.cz-frames small {
+  font-size: 11px;
+  color: #426352;
+}
+.cz-scene {
+  background: #162b2b;
+  color: #f7f7ee;
+  border: 0;
+  border-radius: 14px;
+  padding: 0;
+  width: min(90vw, 42vh, 540px);
+  margin: auto;
+}
+.cz-scene::backdrop {
+  background: #102226c4;
+}
+.cz-scene header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+}
+.cz-scene header button {
+  color: inherit;
+  display: flex;
+}
+.cz-scene video,
+.cz-scene img {
+  width: 100%;
+  display: block;
+  max-height: 76dvh;
+  object-fit: contain;
+}
+.cz-dialog code {
+  overflow-wrap: anywhere;
+}
 .cz-runhead small {
   margin-left: auto;
 }
